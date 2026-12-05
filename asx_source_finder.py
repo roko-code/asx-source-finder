@@ -1,0 +1,1393 @@
+#!/usr/bin/env python3
+"""
+ASX Source Finder: find, download and CHECK the documents an ASX company's FY pack needs.
+
+Enter an ASX code, tick the document types (annual report, corporate governance statement, notice of meeting,
+optionally ASA VI/AGM reports), choose a folder. The program downloads the documents from ASX announcements,
+checks each file with check_sources.py (company name or ABN, period, document type; local, no network, no AI),
+tries the next candidate when a file is not confirmed, and writes <CODE>_source_report.txt in the folder with
+the concerns and any missing documents.
+
+Windows or Mac window:   python asx_source_finder.py
+Without a window:        python asx_source_finder.py --cli --code ORG --year 2026 --dir C:\\temp\\out
+
+Built on the ASX Annual Reports Downloader (v2 fixes for notice ordering and fallback labelling).
+No AI or paid service is used. For personal use; ASX terms apply to automated retrieval.
+"""
+from __future__ import annotations
+import sys
+import os
+import io
+import threading
+import queue
+import webbrowser
+import subprocess
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+except Exception:          # no tkinter (headless): --cli still works
+    tk = ttk = messagebox = filedialog = None
+from pathlib import Path
+from datetime import datetime
+import json
+import csv
+import re
+import time
+
+import requests
+from bs4 import BeautifulSoup
+import pypdf
+
+
+# ---------------------------------------------------------------------------
+# Frozen detection (PyInstaller / Nuitka) & platform-specific paths
+# ---------------------------------------------------------------------------
+if getattr(sys, "frozen", False):
+    # Running as compiled executable
+    BASE_DIR = Path(sys.executable).parent
+    IS_FROZEN = True
+else:
+    # Running as script
+    BASE_DIR = Path(__file__).resolve().parent
+    IS_FROZEN = False
+
+
+def get_app_data_dir() -> Path:
+    """Get platform-appropriate writable application data directory."""
+    if sys.platform == "darwin":
+        # macOS: ~/Library/Application Support/AppName
+        return Path.home() / "Library" / "Application Support" / "ASX_Annual_Reports"
+    elif sys.platform == "win32":
+        # Windows: %LOCALAPPDATA%\AppName
+        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "ASX_Annual_Reports"
+    else:
+        # Linux/Unix: ~/.local/share/AppName
+        return Path.home() / ".local" / "share" / "ASX_Annual_Reports"
+
+
+def get_default_download_dir() -> Path:
+    """Get platform-appropriate default download directory."""
+    if sys.platform == "darwin":
+        return Path.home() / "Documents" / "ASX_Reports"
+    elif sys.platform == "win32":
+        return Path.home() / "Downloads" / "ASX_Reports"
+    else:
+        return Path.home() / "ASX_Reports"
+
+
+# ---------------------------------------------------------------------------
+# Constants & Configuration
+# ---------------------------------------------------------------------------
+ASX_API_BASE = "https://www.asx.com.au/asx/v2/statistics/announcements.do"
+APP_DATA_DIR = get_app_data_dir()
+DEFAULT_DOWNLOAD_DIR = get_default_download_dir()
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+
+AR_KEYWORDS = [
+    "Annual Report",
+    "Annual Financial Report",
+    "Statutory Accounts",
+    "Financial Statements",
+]
+
+CGS_KEYWORDS = [
+    "Corporate Governance Statement",
+    "Corporate Governance",
+    "Appendix 4G",
+    "CGC 4G",
+]
+
+NOM_PATTERN = r'\bnotice\b.*\b(meeting|agm|egm|gm)\b'
+
+# Case-Based AR Selection — matches the logic in src/fetch_annual_reports.py
+# Cases are tried in order; the first match wins. Each case defines:
+#   - pattern: regex to match the report headline (case-insensitive)
+#   - exclude: keywords that invalidate a match
+#   - min_pages: minimum PDF page count threshold
+#   - min_size_bytes: minimum PDF file size threshold
+AR_SELECTION_CASES = [
+    {
+        "name": "annual_report",
+        "pattern": r"Annual Report|Annual Financial Report|Statutory Accounts",
+        "exclude": ["Concise", "Notice", "Proxy", "Presentation", "Explanatory",
+                    "Note", "Addendum", "Clarification", "Erratum", "Correction",
+                    "Letter", "Covering", "Dividend", "Extract"],
+        "min_pages": 50,
+        "min_size_bytes": 2_000_000,  # 2 MB
+    },
+    {
+        "name": "audited_financial",
+        "pattern": r"Audited Financial Statements|Consolidated Annual Financial Statements|Financial Statements\b",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "appendix_4e",
+        "pattern": r"Appendix 4E|Full Year Report|Corporate Report",
+        "exclude": ["Letter", "Proxy", "Notice"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "preliminary_final",
+        "pattern": r"Preliminary Final Report",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "form_10k",
+        "pattern": r"Form 10-K",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "full_year_results",
+        "pattern": r"Full Year Results|Full Year Financial Results",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "annual_information_form",
+        "pattern": r"Annual Information Form",
+        "exclude": ["Concise", "Notice", "Proxy", "Presentation", "Explanatory"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "annual_results",
+        "pattern": r"Annual Results",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+    {
+        "name": "fy_results",
+        "pattern": r"FY\d{2}\s+Results",
+        "exclude": ["Letter"],
+        "min_pages": 10,
+        "min_size_bytes": 10_000_000,  # 10 MB — disambiguate multiple FY Results matches
+    },
+    {
+        "name": "integrated_report",
+        "pattern": r"Integrated Report",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 1_000_000,
+    },
+    {
+        "name": "financial_results_full_year",
+        "pattern": r"Financial Results\s+for\s+full\s+Year",
+        "exclude": ["Letter"],
+        "min_pages": 5,
+        "min_size_bytes": 100_000,
+    },
+]
+
+# Exceptional companies: data spread across multiple reports
+# Type "split_remuneration" = remuneration report filed separately from AR
+EXCEPTIONAL_COMPANIES = {
+    "BHP": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "RIO": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "TCL": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "NAB": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "WBC": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "ANZ": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "WES": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "CSL": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
+    "CSC": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report as Management Information Circular"},
+}
+
+
+# ---------------------------------------------------------------------------
+# ASX Client
+# ---------------------------------------------------------------------------
+class ASXClient:
+    def __init__(self, logger=None):
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": USER_AGENT})
+        self.logger = logger
+
+    def _log(self, msg, level="info"):
+        if self.logger:
+            getattr(self.logger, level)(msg)
+        else:
+            print(f"[{level.upper()}] {msg}")
+
+    def search_announcements(self, asx_code: str, year: int, timeframe: str = "Y") -> list[dict]:
+        """Search ASX announcements for a company/year. Parses HTML response."""
+        params = {
+            "by": "asxCode",
+            "asxCode": asx_code.upper(),
+            "timeframe": timeframe,
+            "year": year,
+        }
+        try:
+            resp = self.session.get(ASX_API_BASE, params=params, timeout=30)
+            resp.raise_for_status()
+            
+            # Parse HTML response
+            soup = BeautifulSoup(resp.text, "html.parser")
+            announcements = []
+            
+            # Find all announcement links
+            for link in soup.find_all("a", href=True):
+                href = link["href"]
+                if "/asx/v2/statistics/displayAnnouncement.do" in href:
+                    raw_text = link.get_text(strip=True)
+                    # Extract reported file size (e.g., "pages3.4MB", "12 pages2.1MB")
+                    size_match = re.search(r'pages?\s*(\d+(?:\.\d+)?)\s*([KM])B?', raw_text, re.IGNORECASE)
+                    reported_size = 0
+                    if size_match:
+                        num = float(size_match.group(1))
+                        unit = size_match.group(2).upper()
+                        reported_size = int(num * (1000 if unit == "K" else 1_000_000))
+                    # Clean up headline (remove size info like "pages6.7MB")
+                    headline = re.sub(r"\s*pages?[\d\.]+[KM]?B?$", "", raw_text, flags=re.IGNORECASE).strip()
+                    
+                    # Build full URL
+                    if href.startswith("/"):
+                        url = "https://www.asx.com.au" + href
+                    else:
+                        url = href
+                    
+                    announcements.append({
+                        "headline": headline,
+                        "reported_size_bytes": reported_size,
+                        "url": url,
+                        "documentUrl": url,
+                        "pdfUrl": url,
+                    })
+            
+            return announcements
+        except Exception as e:
+            self._log(f"Search failed for {asx_code} {year}: {e}", "error")
+            return []
+
+    def verify_asx_code(self, asx_code: str, year: int) -> bool:
+        """Verify that an ASX code is valid by checking the announcements page responds with data.
+        Returns True if the code exists and has announcement rows, False otherwise.
+        """
+        try:
+            resp = self.session.get(
+                ASX_API_BASE,
+                params={
+                    "by": "asxCode",
+                    "asxCode": asx_code.upper(),
+                    "timeframe": "Y",
+                    "year": year,
+                },
+                timeout=15,
+            )
+            if resp.status_code == 404:
+                self._log(f"ASX code '{asx_code}' not found (404)", "error")
+                return False
+            if resp.status_code != 200:
+                self._log(f"ASX code '{asx_code}' returned HTTP {resp.status_code}", "warning")
+                return False
+            # Check if the page contains announcement table rows
+            soup = BeautifulSoup(resp.text, "html.parser")
+            has_announcements = bool(soup.find("a", href=re.compile(r"displayAnnouncement\.do")))
+            if not has_announcements:
+                self._log(f"ASX code '{asx_code}' — no announcements found for {year}", "warning")
+                return False
+            return True
+        except Exception as e:
+            self._log(f"ASX code verification failed for '{asx_code}': {e}", "error")
+            return False
+
+    def fetch_pdf_bytes(self, url: str) -> bytes | None:
+        """Download PDF content from URL. Handles ASX HTML wrapper pages."""
+        try:
+            resp = self.session.get(url, timeout=60)
+            resp.raise_for_status()
+            content_type = resp.headers.get("Content-Type", "")
+            
+            # If already a PDF, return directly
+            if "pdf" in content_type.lower() or url.lower().endswith(".pdf"):
+                return resp.content
+            
+            # If HTML, extract actual PDF URL from page
+            if "html" in content_type.lower():
+                # Look for PDF URL in announcements.asx.com.au domain
+                import re
+                pdf_urls = re.findall(r'https?://announcements\.asx\.com\.au/asxpdf/[^"\s>]+\.pdf', resp.text)
+                if pdf_urls:
+                    real_pdf_url = pdf_urls[0]
+                    self._log(f"Found real PDF URL: {real_pdf_url}")
+                    pdf_resp = self.session.get(real_pdf_url, timeout=60)
+                    pdf_resp.raise_for_status()
+                    return pdf_resp.content
+                
+                # Fallback: look for any .pdf URL
+                pdf_urls = re.findall(r'https?://[^"\s>]+\.pdf', resp.text)
+                if pdf_urls:
+                    real_pdf_url = pdf_urls[0]
+                    self._log(f"Found fallback PDF URL: {real_pdf_url}")
+                    pdf_resp = self.session.get(real_pdf_url, timeout=60)
+                    pdf_resp.raise_for_status()
+                    return pdf_resp.content
+            
+            self._log(f"URL does not appear to be a PDF and no PDF link found: {url}", "warning")
+            return resp.content
+        except Exception as e:
+            self._log(f"PDF fetch failed for {url}: {e}", "error")
+            return None
+
+
+# ---------------------------------------------------------------------------
+# PDF Verification
+# ---------------------------------------------------------------------------
+def verify_pdf(pdf_bytes: bytes, min_pages: int = 10, min_size_bytes: int = 1_000_000) -> tuple[int, int, bool]:
+    """Verify PDF meets minimum page count and size. Returns (pages, size, valid)."""
+    size = len(pdf_bytes)
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        pages = len(reader.pages)
+    except Exception:
+        pages = 0
+
+    valid = pages >= min_pages and size >= min_size_bytes
+    return pages, size, valid
+
+
+# ---------------------------------------------------------------------------
+# Case-Based Report Matching Logic
+# ---------------------------------------------------------------------------
+def select_report_case(headline: str) -> dict | None:
+    """Match a headline against AR selection cases. Returns the matched case dict or None."""
+    headline_lower = headline.lower()
+    for case in AR_SELECTION_CASES:
+        if any(ex.lower() in headline_lower for ex in case["exclude"]):
+            continue
+        if re.search(case["pattern"], headline, re.IGNORECASE):
+            return case
+    return None
+
+
+def is_annual_report(headline: str) -> bool:
+    """Check if announcement headline matches any annual report case. Maintains backward compat."""
+    return select_report_case(headline) is not None
+
+
+def is_cgs_report(headline: str) -> bool:
+    """Check if announcement headline matches CGS patterns."""
+    headline_lower = headline.lower()
+    return any(kw.lower() in headline_lower for kw in CGS_KEYWORDS)
+
+
+def extract_report_year(headline: str, pub_year: int) -> int:
+    """Extract the financial year from headline, fallback to publication year."""
+    # Look for FY2026, 2026, year ending 2026, etc.
+    patterns = [
+        r"FY\s*(\d{4})",
+        r"(\d{4})\s*Annual Report",
+        r"year ending\s+(\d{4})",
+        r"financial year\s+(\d{4})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, headline, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+    return pub_year
+
+
+# ---------------------------------------------------------------------------
+# v2 fixes: NoM ordering and labelling, fallback AR labelling
+# ---------------------------------------------------------------------------
+# AR cases whose file is a genuine annual report and may be saved as <CODE>_<year>_AR.pdf.
+# Every other case (Appendix 4E, full year results, FY results ...) is a FALLBACK document: it is saved as
+# <CODE>_<year>_AR_<case>.pdf so it cannot be mistaken for an annual report, and is flagged in the log
+# and in download_summary_*.csv. Rename it yourself if you decide it is acceptable.
+PRIMARY_AR_CASES = {"annual_report", "integrated_report"}
+
+_MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
+_HELD_RE = re.compile(
+    r"(?:will\s+be|is\s+to\s+be|are\s+to\s+be|to\s+be)\s+held.{0,250}?\b\d{1,2}(?:st|nd|rd|th)?\s+(?:%s)\s+(20\d{2})" % _MONTHS,
+    re.IGNORECASE | re.DOTALL)
+_WEEKDAY_RE = re.compile(
+    r"\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,?\s+\d{1,2}(?:st|nd|rd|th)?\s+(?:%s)\s+(20\d{2})" % _MONTHS,
+    re.IGNORECASE)
+
+
+def nom_sort_key(headline: str, reported_size_bytes: int = 0) -> tuple:
+    """Sort key for Notice of Meeting candidates, best first (ascending sort).
+    Order: real notices before 'letter' announcements, ordinary/annual meetings before extraordinary/special
+    ones, then LARGER reported size first (the notice itself is normally bigger than a proxy form or cover note).
+    (v1 sorted letters first and smallest first, the opposite of its own comment.)"""
+    h = headline or ""
+    is_letter = bool(re.search(r"\bletter\b", h, re.IGNORECASE))
+    is_special = bool(re.search(r"\b(extraordinary|egm|special)\b", h, re.IGNORECASE))
+    return (is_letter, is_special, -int(reported_size_bytes or 0))
+
+
+def pdf_meeting_year(pdf_bytes: bytes, max_pages: int = 5) -> int | None:
+    """Year of the meeting date printed in the first pages ('... will be held ... on Wednesday, 14 October 2026'),
+    or None. Used only to LABEL a downloaded notice with the year of the meeting it is for."""
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        text = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(max_pages, len(reader.pages))))
+    except Exception:
+        return None
+    m = _HELD_RE.search(text) or _WEEKDAY_RE.search(text)
+    return int(m.group(1)) if m else None
+
+
+def label_nom_year(headline: str, search_year: int, pdf_bytes: bytes) -> tuple[int, str]:
+    """Which meeting year is this notice for? Returns (year, basis). Priority: meeting date in the file, then a
+    year in the headline, then the calendar year it was searched under."""
+    py = pdf_meeting_year(pdf_bytes)
+    if py:
+        return py, "meeting date in file"
+    m = re.search(r"\b(20\d{2})\b", headline or "")
+    if m:
+        return int(m.group(1)), "year in headline"
+    return search_year, "announcement year only (no meeting date or year found)"
+
+
+
+# ---------------------------------------------------------------------------
+# Source checking: check_sources.py is bundled (local, no network, no LLM)
+# ---------------------------------------------------------------------------
+try:
+    import logging
+    logging.getLogger("pypdf").setLevel(logging.CRITICAL)
+except Exception:
+    pass
+try:
+    import check_sources as CS
+    CS_ERROR = None
+except Exception as _e:            # the checker is optional: the finder still downloads without it
+    CS = None
+    CS_ERROR = str(_e)
+
+APP_NAME = "ASX Source Finder"
+APP_VERSION = "1.0 (3 Dec 2026)"
+RANK = {None: 0, "confirmed": 0, "suspect": 1, "wrong": 2}
+
+
+def app_dir() -> Path:
+    return Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+
+
+def find_registry() -> str | None:
+    """A registry csv next to the program (reference/company_registry_seed.csv) wins over the bundled copy."""
+    for base in (app_dir(), Path(getattr(sys, "_MEIPASS", app_dir()))):
+        p = base / "reference" / "company_registry_seed.csv"
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def registry_row(code: str) -> dict:
+    p = find_registry()
+    if not p:
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                r = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items()}
+                if r.get("asx_code", "").upper() == code.upper():
+                    return r
+    except Exception:
+        pass
+    return {}
+
+
+def fmt_abn(a: str | None) -> str:
+    d = re.sub(r"\D", "", a or "")
+    return f"{d[:2]} {d[2:5]} {d[5:8]} {d[8:]}" if len(d) == 11 else (a or "-")
+
+
+class _LogAdapter:
+    """Lets ASXClient (which expects a logging-style object) write to the engine's log."""
+    def __init__(self, f):
+        self.f = f
+
+    def info(self, m): self.f(m, "info")
+    def warning(self, m): self.f(m, "warning")
+    def error(self, m): self.f(m, "error")
+
+
+class Options:
+    def __init__(self, ar=True, cgs=True, nom=True, vi=False, check=True, verify_pdfs=True, skip_existing=True):
+        self.ar, self.cgs, self.nom, self.vi = ar, cgs, nom, vi
+        self.check, self.verify_pdfs, self.skip_existing = check, verify_pdfs, skip_existing
+
+    def types(self):
+        return [k for k, v in (("AR", self.ar), ("CGS", self.cgs), ("NOM", self.nom), ("VI", self.vi)) if v]
+
+
+# ---------------------------------------------------------------------------
+# Engine (no GUI code: used by the window and by --cli)
+# ---------------------------------------------------------------------------
+class SourceFinder:
+    MAX_TRIES = {"AR": 3, "CGS": 3, "NOM": 5}
+
+    def __init__(self, download_dir, opts, log=None, status=None, progress=None, should_stop=None):
+        self.download_dir = Path(download_dir)
+        self.opts = opts
+        self._log_cb = log or (lambda m, lvl="info": print(f"[{lvl.upper()}] {m}"))
+        self._status_cb = status or (lambda m: None)
+        self._progress_cb = progress or (lambda p: None)
+        self.should_stop = should_stop or (lambda: False)
+        self.client = ASXClient(_LogAdapter(self._log))
+        self._ann_cache = {}
+        self.work_dir = self.download_dir / "_work"
+        self.reports = []
+        self.offline = False
+
+    # ---- plumbing
+    def _log(self, msg, level="info"):
+        self._log_cb(msg, level)
+
+    def _status(self, msg):
+        self._status_cb(msg)
+
+    def _ann(self, code, year):
+        k = (code, year)
+        if k not in self._ann_cache:
+            self._ann_cache[k] = self.client.search_announcements(code, year)
+        return self._ann_cache[k]
+
+    @staticmethod
+    def _cand(a, search_year, case=None):
+        url = a.get("url") or a.get("documentUrl") or a.get("pdfUrl") or ""
+        if url and not url.startswith("http"):
+            url = "https://www.asx.com.au" + url
+        return {"headline": a.get("headline", ""), "url": url, "size": a.get("reported_size_bytes", 0),
+                "search_year": search_year, "case": case}
+
+    # ---- checking
+    def _check_path(self, path, ck_kind, code, lyear, ctx):
+        if not self.opts.check:
+            return None
+        if CS is None:
+            return None
+        try:
+            return CS.check_file(str(path), ck_kind, code, lyear, ctx.get("company_name"), None, False, pypdf, ctx)
+        except Exception as e:  # never let one bad file stop the run
+            return {"verdict": "suspect", "reasons": [f"internal error while checking: {e}"], "warnings": [], "info": []}
+
+    def _check_bytes(self, data, display_name, ck_kind, code, lyear, ctx):
+        if not (self.opts.check and CS):
+            return None
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.work_dir / display_name
+        try:
+            tmp.write_bytes(data)
+            return self._check_path(tmp, ck_kind, code, lyear, ctx)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _extras(r):
+        if not r:
+            return {}
+        keys = ["entity_found", "entity_match_type", "abn_match", "abn_expected", "period_end_found", "period_ok",
+                "doctype_guess", "contents_page_pdf", "remuneration_report_page_printed",
+                "corporate_governance_page_printed", "cg_statement_separate", "page_offset_pdf_minus_printed",
+                "cover_letter_attachments", "cover_letter_detected", "combined_cgs_4g", "meeting_date",
+                "meeting_weekday_printed", "meeting_time", "meeting_venue", "meeting_type", "other_entities",
+                "encrypted"]
+        return {k: r.get(k) for k in keys}
+
+    def _doc(self, rep, kind, year, status, **kw):
+        d = {"kind": kind, "year": year, "status": status, "file": "", "headline": "", "case": None, "fallback": False,
+             "pages": None, "size": None, "verdict": None, "reasons": [], "warnings": [], "info": [], "extras": {},
+             "note": "", "tried": 0}
+        d.update(kw)
+        rep["docs"].append(d)
+        return d
+
+    def _finalize(self, rep, spec, item, ctx, note=""):
+        name = spec["name_fn"](item["lyear"], item["case"])
+        path = self.download_dir / name
+        try:
+            path.write_bytes(item["data"])
+        except Exception as e:
+            self._log(f"{rep['code']}: could not save {name}: {e}", "error")
+            return self._doc(rep, spec["kind"], spec["target_year"], "failed", note=f"could not save {name}: {e}")
+        r = item.get("result")
+        v = (r or {}).get("verdict")
+        fb = item["fallback"]
+        d = self._doc(rep, spec["kind"], item["lyear"], "saved", file=name, headline=item["cand"]["headline"],
+                      case=item["case"], fallback=fb, pages=item["pages"], size=item["size"], verdict=v,
+                      reasons=list((r or {}).get("reasons") or []), warnings=list((r or {}).get("warnings") or []),
+                      info=list((r or {}).get("info") or []), extras=self._extras(r), note=note,
+                      tried=item.get("tried", 0))
+        rep["_names"].add(name)
+        lvl = "success" if v in (None, "confirmed") and not fb else "warning"
+        self._log(f"{rep['code']} {spec['kind']} {item['lyear']}: saved {name} "
+                  f"({item['pages']} pages, {item['size'] // 1024} KB)" + (f" - {v.upper()}" if v else "")
+                  + (" - FALLBACK" if fb else ""), lvl)
+        return d
+
+    def _existing(self, rep, spec, ctx):
+        """skip_existing: file for the target year is already there; check it instead of downloading."""
+        name = spec["name_fn"](spec["target_year"], None)
+        path = self.download_dir / name
+        if not (self.opts.skip_existing and path.exists()):
+            return None
+        r = self._check_path(path, spec["ck_kind"], rep["code"], spec["target_year"], ctx)
+        v = (r or {}).get("verdict")
+        try:
+            pages = len(pypdf.PdfReader(str(path)).pages)
+        except Exception:
+            pages = None
+        d = self._doc(rep, spec["kind"], spec["target_year"], "existing", file=name, pages=pages,
+                      size=path.stat().st_size, verdict=v, reasons=list((r or {}).get("reasons") or []),
+                      warnings=list((r or {}).get("warnings") or []), info=list((r or {}).get("info") or []),
+                      extras=self._extras(r), note="file was already in the folder (not downloaded again)")
+        rep["_names"].add(name)
+        self._log(f"{rep['code']} {spec['kind']} {spec['target_year']}: {name} already exists"
+                  + (f" - checked: {v.upper()}" if v else ""), "warning" if v not in (None, "confirmed") else "info")
+        return d
+
+    def _acquire(self, rep, ctx, spec, cands):
+        """Try candidates in order until one is confirmed by the checker (or the first valid one when checking is off)."""
+        kind, tgt, code = spec["kind"], spec["target_year"], rep["code"]
+        trials = rep["trials"].setdefault(f"{kind} {tgt}", [])
+        ex = self._existing(rep, spec, ctx)
+        if ex:
+            return ex
+        best, other, tries = None, None, 0
+        for cand in cands:
+            if self.should_stop() or tries >= self.MAX_TRIES[kind]:
+                break
+            if not cand["url"]:
+                continue
+            tries += 1
+            self._status(f"{code} {tgt}: downloading {kind} (candidate {tries})...")
+            t = {"headline": cand["headline"], "size": cand["size"], "case": cand["case"], "outcome": ""}
+            trials.append(t)
+            data = self.client.fetch_pdf_bytes(cand["url"])
+            if not (data and data.startswith(b"%PDF")):
+                t["outcome"] = "could not download a PDF"
+                continue
+            lyear, basis, case = spec["label_fn"](cand, data)
+            pages, size, ok, why = spec["validate_fn"](cand, data)
+            t.update(year=lyear, pages=pages, bytes=size)
+            if self.opts.verify_pdfs and not ok:
+                t["outcome"] = f"rejected: {why}"
+                continue
+            if spec["enforce_year"] and lyear != tgt:
+                t["outcome"] = f"is for the {lyear} meeting, not {tgt} ({basis})"
+                if other is None:
+                    other = {"cand": cand, "data": data, "lyear": lyear, "case": case, "pages": pages, "size": size,
+                             "fallback": True, "basis": basis, "tried": tries}
+                continue
+            name = spec["name_fn"](lyear, case)
+            if name in rep["_names"]:
+                t["outcome"] = f"duplicate: {name} was already saved in this run"
+                continue
+            fb = spec["fallback_fn"](case)
+            r = self._check_bytes(data, name, spec["ck_kind"], code, lyear, ctx)
+            v = (r or {}).get("verdict")
+            t["verdict"] = v
+            item = {"cand": cand, "data": data, "lyear": lyear, "case": case, "pages": pages, "size": size,
+                    "fallback": fb, "result": r, "v": v, "tried": tries}
+            if v in (None, "confirmed") and not fb:
+                t["outcome"] = "accepted" + ("" if v else " (not checked)")
+                return self._finalize(rep, spec, item, ctx)
+            if fb and v in (None, "confirmed"):
+                t["outcome"] = f"fallback document ({case}); kept as a last resort" + (f"; {v.upper()}" if v else "")
+            else:
+                first = ((r or {}).get("reasons") or [""])[0]
+                t["outcome"] = f"{(v or '').upper()}: {first}"[:220]
+            if best is None or (RANK[v], 1 if fb else 0) < (RANK[best["v"]], 1 if best["fallback"] else 0):
+                best = item
+        if best is not None:
+            note = ""
+            if RANK[best["v"]] > 0 or best["fallback"]:
+                note = f"no candidate was confirmed (tried {tries}); this is the closest"
+            return self._finalize(rep, spec, best, ctx, note)
+        if other is not None:
+            r = self._check_bytes(other["data"], spec["name_fn"](other["lyear"], other["case"]), spec["ck_kind"],
+                                  code, other["lyear"], ctx)
+            other["result"], other["v"] = r, (r or {}).get("verdict")
+            note = (f"FALLBACK: no {tgt} {kind} found; this one is for {other['lyear']} ({other['basis']}); "
+                    f"saved under that year")
+            return self._finalize(rep, spec, other, ctx, note)
+        return self._doc(rep, kind, tgt, "missing", tried=tries)
+
+    # ---- document specs
+    def _spec_ar(self, code, y):
+        def label(c, data):
+            return extract_report_year(c["headline"], c["search_year"]), "headline", c["case"]
+
+        def validate(c, data):
+            case = c["_case_obj"]
+            pages, size, ok = verify_pdf(data, case["min_pages"], case["min_size_bytes"])
+            return pages, size, ok, f"{pages} pages, {size // 1024} KB (needs {case['min_pages']}+ pages and {case['min_size_bytes'] // 1000} KB for '{case['name']}')"
+
+        return {"kind": "AR", "ck_kind": "AR", "target_year": y, "enforce_year": False,
+                "name_fn": lambda ly, case: (f"{code}_{ly}_AR_{case}.pdf" if case and case not in PRIMARY_AR_CASES else f"{code}_{ly}_AR.pdf"),
+                "label_fn": label, "validate_fn": validate,
+                "fallback_fn": lambda case: bool(case) and case not in PRIMARY_AR_CASES}
+
+    def _spec_cgs(self, code, y):
+        def validate(c, data):
+            pages, size, _ = verify_pdf(data, 0, 0)
+            return pages, size, pages > 0, "no readable pages"
+        return {"kind": "CGS", "ck_kind": "CGS", "target_year": y, "enforce_year": False,
+                "name_fn": lambda ly, case: f"{code}_{ly}_CGS.pdf",
+                "label_fn": lambda c, data: (y, "searched year", None), "validate_fn": validate,
+                "fallback_fn": lambda case: False}
+
+    def _spec_nom(self, code, y):
+        def label(c, data):
+            ly, basis = label_nom_year(c["headline"], c["search_year"], data)
+            return ly, basis, None
+
+        def validate(c, data):
+            pages, size, _ = verify_pdf(data, 0, 0)
+            return pages, size, pages > 0, "no readable pages"
+        return {"kind": "NOM", "ck_kind": "NOM", "target_year": y, "enforce_year": True,
+                "name_fn": lambda ly, case: f"{code}_{ly}_NOM.pdf",
+                "label_fn": label, "validate_fn": validate, "fallback_fn": lambda case: False}
+
+    # ---- the run
+    def run(self, codes, start_y, end_y):
+        self.reports = []
+        steps = max(1, len(codes) * ((end_y - start_y + 1) * self.opts.ar + self.opts.cgs + self.opts.nom + self.opts.vi + 1))
+        done = 0
+
+        def tick():
+            nonlocal done
+            done += 1
+            self._progress_cb(min(100.0, done / steps * 100))
+
+        for code in codes:
+            if self.should_stop():
+                break
+            rep = {"code": code, "start": start_y, "end": end_y, "docs": [], "trials": {}, "concerns": [],
+                   "_names": set(), "ctx": None, "name": "", "report_file": "", "valid_code": True,
+                   "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "types": self.opts.types(), "offline": self.offline}
+            self.reports.append(rep)
+            self._status(f"{code}: starting...")
+            ctx = {"company_name": None, "abn": None, "alts": [], "registry_file": None, "info": [], "warnings": [],
+                   "map": {}, "names": {}}
+            if CS is not None:
+                try:
+                    reg = find_registry()
+                    ctx = CS.build_abn_context(code, None, None, [], reg if reg else "none", str(app_dir()))
+                except Exception as e:
+                    self._log(f"{code}: registry could not be read ({e}); identity check limited", "warning")
+            rep["ctx"], rep["name"] = ctx, ctx.get("company_name") or ""
+            rep["registry_row"] = registry_row(code)
+            tick()
+
+            if not self.client.verify_asx_code(code, end_y):
+                rep["valid_code"] = False
+                self._log(f"{code}: ASX returned no announcements for {end_y} (wrong code, or ASX could not be reached)", "error")
+                for _ in range(steps // max(1, len(codes)) - 1):
+                    tick()
+                self._finish_report(rep)
+                continue
+
+            Path(self.download_dir).mkdir(parents=True, exist_ok=True)
+
+            if self.opts.ar:
+                for y in range(start_y, end_y + 1):
+                    if self.should_stop():
+                        break
+                    self._status(f"{code} {y}: searching annual report announcements...")
+                    cands = []
+                    for ann in self._ann(code, y):
+                        case = select_report_case(ann.get("headline", ""))
+                        if case:
+                            c = self._cand(ann, y, case["name"])
+                            c["_case_obj"] = case
+                            cands.append(c)
+                    prio = {c["name"]: i for i, c in enumerate(AR_SELECTION_CASES)}
+                    cands.sort(key=lambda c: (prio.get(c["case"], 99), -c["size"]))
+                    doc = self._acquire(rep, ctx, self._spec_ar(code, y), cands)
+                    if doc["status"] == "missing":
+                        self._log(f"{code} AR {y}: no annual report found" + (f" ({len(cands)} candidate headlines)" if cands else " (no matching headlines)"), "warning")
+                    tick()
+
+            if self.opts.cgs and not self.should_stop():
+                self._status(f"{code} {end_y}: searching governance statements...")
+                cg = [self._cand(a, end_y) for a in self._ann(code, end_y) if is_cgs_report(a.get("headline", ""))]
+                cg.sort(key=lambda c: (0 if re.search(r"corporate governance statement", c["headline"], re.I) else 1, -c["size"]))
+                doc = self._acquire(rep, ctx, self._spec_cgs(code, end_y), cg)
+                if doc["status"] == "missing":
+                    self._log(f"{code} CGS {end_y}: no governance statement announcement found (it may be inside the annual report)", "warning")
+                tick()
+
+            if self.opts.nom and not self.should_stop():
+                self._status(f"{code} {end_y}: searching notices of meeting...")
+                nom = []
+                for sy in (end_y, end_y - 1):
+                    hits = [self._cand(a, sy) for a in self._ann(code, sy)
+                            if re.search(NOM_PATTERN, a.get("headline", ""), re.IGNORECASE)]
+                    hits.sort(key=lambda c: nom_sort_key(c["headline"], c["size"]))
+                    nom += hits
+                doc = self._acquire(rep, ctx, self._spec_nom(code, end_y), nom)
+                if doc["status"] == "missing":
+                    self._log(f"{code} NOM {end_y}: no notice of meeting found", "warning")
+                tick()
+
+            if self.opts.vi and not self.should_stop():
+                self._status(f"{code}: ASA VI / AGM reports...")
+                vi = self._download_vi_reports(code, end_y)
+                self._doc(rep, "VI", end_y, "saved" if vi else "missing", file=(str(vi) if vi else ""),
+                          note="ASA material for earlier years; not identity-checked")
+                tick()
+            self._finish_report(rep)
+        try:
+            self.work_dir.rmdir()
+        except OSError:
+            pass
+        self._progress_cb(100.0)
+        return self.reports
+
+    # ---- ASA VI download (unchanged from the original program)
+    def _download_vi_reports(self, ticker: str, target_year: int) -> str | None:
+        """Download VI/AGM/EGM reports from ASA website."""
+        ASA_BASE_URL = "https://www.australianshareholders.com.au"
+        HEADERS = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+
+        years_back = 5
+        target_years = set(range(target_year - years_back, target_year))
+        vi_dir = self.download_dir / "vi_reports"
+        vi_dir.mkdir(parents=True, exist_ok=True)
+
+        company_url = f"{ASA_BASE_URL}/company/{ticker.lower()}/"
+        self._log(f"ASA: Scraping {company_url}")
+
+        try:
+            response = self.client.session.get(company_url, headers=HEADERS, timeout=15)
+        except Exception as e:
+            self._log(f"ASA: Error connecting for {ticker}: {e}", "warning")
+            return None
+
+        if response.status_code != 200:
+            self._log(f"ASA: Page returned HTTP {response.status_code} for {ticker}", "warning")
+            return None
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        sections = [
+            ("voting-intentions", "VI"),
+            ("meeting-reports", None),
+        ]
+
+        count = 0
+        for class_name, fixed_type in sections:
+            section = soup.find("div", class_=class_name)
+            if not section:
+                continue
+
+            for link in section.find_all("a", href=True):
+                href = link["href"]
+                link_text = link.get_text(strip=True)
+
+                year_match = re.search(r"(\d{4})", link_text)
+                if not year_match:
+                    continue
+
+                year = int(year_match.group(1))
+                if year not in target_years:
+                    continue
+
+                if fixed_type:
+                    report_type = fixed_type
+                else:
+                    report_type = "EGM" if re.search(r"\bEGM\b", link_text, re.IGNORECASE) else "AGM"
+
+                pdf_url = href if href.startswith("http") else ASA_BASE_URL + href
+                self._log(f"ASA: Downloading {link_text}")
+
+                try:
+                    pdf_response = self.client.session.get(pdf_url, headers=HEADERS, timeout=60)
+                    if pdf_response.status_code != 200:
+                        continue
+                    if not pdf_response.content.startswith(b"%PDF"):
+                        continue
+
+                    suffix = "VIR" if report_type == "VI" else report_type
+                    filename = f"{ticker}_{year}_{suffix}.pdf"
+                    file_path = vi_dir / filename
+                    with open(file_path, "wb") as f:
+                        f.write(pdf_response.content)
+
+                    size_kb = round(len(pdf_response.content) / 1024, 1)
+                    self._log(f"ASA: Saved {filename} ({size_kb} KB)")
+                    count += 1
+                except Exception as e:
+                    self._log(f"ASA: Error downloading {link_text}: {e}", "error")
+
+        if count > 0:
+            return str(vi_dir)
+        self._log(f"ASA: No VI reports found for years {sorted(target_years)}")
+        return None
+
+    # ---- report
+    def _finish_report(self, rep):
+        rep["concerns"] = assess(rep)
+        text = render_report(rep, self)
+        out = self.download_dir / f"{rep['code']}_source_report.txt"
+        try:
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            rep["report_file"] = str(out)
+            self._log(f"{rep['code']}: report written to {out}", "success")
+        except Exception as e:
+            self._log(f"{rep['code']}: could not write report: {e}", "error")
+        rep["text"] = text
+
+
+# ---------------------------------------------------------------------------
+# Concerns and the plain-text report
+# ---------------------------------------------------------------------------
+def assess(rep):
+    """List of (severity, text), most important first. HIGH = act before using; MED = look at it; LOW = for information."""
+    C = []
+    code, end, start = rep["code"], rep["end"], rep["start"]
+    if not rep["valid_code"]:
+        return [("HIGH", f"ASX returned no announcements for {code} in {end}: the code may be wrong, or ASX could not be reached (check your internet connection and try again). Nothing was downloaded.")]
+    ctx, row = rep.get("ctx") or {}, rep.get("registry_row") or {}
+    if CS is None:
+        C.append(("HIGH", f"The identity checker could not be loaded ({CS_ERROR}); files were downloaded but NOT checked."))
+    if not row:
+        C.append(("MED", f"{code} is not in the ASA company registry, so there is no ABN or registered name on record. "
+                         "The check relies on the name printed in the document only (weaker identity evidence)."))
+    else:
+        if (row.get("foreign_incorporated", "").upper() == "Y") or (row.get("country_of_incorporation", "").upper() not in ("", "AUSTRALIA", "AU")):
+            C.append(("MED", f"Registry marks {code} as foreign-incorporated ({row.get('country_of_incorporation') or 'country not set'}, "
+                             f"profile {row.get('doc_profile_suggested') or 'n/a'}). Its documents and governance reporting may not follow the Australian pattern."))
+        elif row.get("doc_profile_suggested") and row.get("doc_profile_suggested") != "AU_company":
+            C.append(("MED", f"Registry document profile for {code} is '{row['doc_profile_suggested']}', not a standard Australian company."))
+        if not ctx.get("abn"):
+            C.append(("MED", f"No ABN on record for {code}; the ABN part of the identity check cannot run."))
+        if ctx.get("alts"):
+            C.append(("LOW", f"{code} is a group with several ABNs (stapled or renamed entities): {', '.join(fmt_abn(a) for a in [ctx.get('abn')] + list(ctx['alts']) if a)}."))
+    for w in ctx.get("warnings") or []:
+        C.append(("LOW", f"Registry: {w}"))
+
+    for d in rep["docs"]:
+        k, y = d["kind"], d["year"]
+        label = f"{k} {y}"
+        if d["status"] == "missing":
+            sev = "HIGH" if ((k == "AR" and y == end) or k == "NOM") else "MED"
+            extra = {"AR": "No announcement with an annual-report type headline produced a valid PDF." + (" It may not be published yet." if y == end else ""),
+                     "CGS": "No governance-statement announcement was found; the statement may be inside the annual report (check the AR contents page).",
+                     "NOM": "No notice-of-meeting announcement was found for this meeting year (it may not be lodged yet).",
+                     "VI": "Nothing found on the ASA company page for earlier years."}.get(k, "")
+            if rep.get("offline"):
+                sev, extra = "MED", "There is no such file in the folder (check-only mode did not search ASX)."
+            C.append((sev, f"MISSING {label}. {extra}"))
+            tr = rep["trials"].get(f"{k} {y}") or []
+            if tr and not rep.get("offline"):
+                C.append(("LOW", f"{label}: {len(tr)} candidate(s) were tried and none was usable (see the candidate list below)."))
+            continue
+        if d["status"] == "failed":
+            C.append(("HIGH", f"{label}: {d['note']}"))
+            continue
+        v = d.get("verdict")
+        who = d["file"] or label
+        if v == "wrong":
+            C.append(("HIGH", f"{who} is WRONG: " + "; ".join(d["reasons"][:3])))
+        elif v == "suspect":
+            C.append(("MED", f"{who} is SUSPECT (not confirmed as the right document): " + "; ".join(d["reasons"][:3])))
+        if d.get("fallback") and d["kind"] == "AR":
+            C.append(("MED", f"{who}: this is a fallback document (matched '{d['case']}', headline \"{d['headline'][:80]}\"), not an annual-report headline. Rename it only if you accept it."))
+        elif d.get("fallback"):
+            C.append(("MED", f"{who}: {d['note']}"))
+        elif d.get("note") and d["status"] != "existing":
+            C.append(("MED", f"{who}: {d['note']}"))
+        if d["status"] == "existing" and v in (None,):
+            C.append(("LOW", f"{who} was already in the folder and was not re-checked (checking is off)."))
+        ex = d.get("extras") or {}
+        if k == "AR" and v:
+            if ex.get("cover_letter_detected"):
+                C.append(("LOW", f"{who}: starts with an ASX cover letter; the report itself follows it (normal for results-day releases)."))
+            if ex.get("contents_page_pdf") is None:
+                C.append(("MED", f"{who}: no contents page was found, so the remuneration report and governance statement page numbers could not be located (unusual layout)."))
+            else:
+                if ex.get("remuneration_report_page_printed") is None:
+                    C.append(("MED", f"{who}: the contents page has no remuneration report entry. It may be a separate document (the original program treated BHP, RIO, TCL, NAB, WBC, ANZ, WES, CSL and CSC this way)."))
+                if ex.get("corporate_governance_page_printed") is None and ex.get("cg_statement_separate") is not True:
+                    C.append(("LOW", f"{who}: no corporate governance entry on the contents page; the statement may be separate or online-only."))
+            if ex.get("cg_statement_separate") is True:
+                C.append(("LOW", f"{who}: the governance statement is a separate document from the annual report."))
+        if k == "NOM" and v:
+            miss = [n for n, key in (("weekday", "meeting_weekday_printed"), ("time", "meeting_time"), ("venue", "meeting_venue")) if not ex.get(key)]
+            if not ex.get("meeting_date"):
+                C.append(("MED", f"{who}: no meeting date could be read from the notice."))
+            elif miss:
+                C.append(("LOW", f"{who}: meeting date {ex['meeting_date']} read, but no {', '.join(miss)} found (may be formatted unusually)."))
+        for wmsg in d.get("warnings") or []:
+            C.append(("LOW", f"{who}: {wmsg}"))
+
+    seen, out = set(), []
+    for sev, t in sorted(C, key=lambda x: {"HIGH": 0, "MED": 1, "LOW": 2}[x[0]]):
+        if t not in seen:
+            seen.add(t)
+            out.append((sev, t))
+    return out
+
+
+def render_report(rep, eng) -> str:
+    L = []
+    code = rep["code"]
+    L.append(f"{APP_NAME} report: {code}" + (f"  {rep['name']}" if rep.get("name") else ""))
+    L.append("=" * 78)
+    ctx = rep.get("ctx") or {}
+    L.append(f"Run:        {rep['started']}   years {rep['start']}-{rep['end']}   types: {', '.join(rep['types']) or '-'}")
+    L.append(f"Folder:     {eng.download_dir}" + ("   MODE: check files already in the folder (no ASX search; 'missing' means not in the folder)" if getattr(eng, "offline", False) else ""))
+    L.append(f"Identity:   registered name: {rep.get('name') or 'not in registry'}   ABN: {fmt_abn(ctx.get('abn')) if ctx.get('abn') else 'none on record'}"
+             + (f"   other ABNs: {', '.join(fmt_abn(a) for a in ctx['alts'])}" if ctx.get("alts") else ""))
+    L.append(f"Checking:   {'ON (check_sources, local: entity, ABN, period, document type)' if (eng.opts.check and CS) else 'OFF or unavailable'}"
+             + (f"   registry: {os.path.basename(ctx['registry_file'])}" if ctx.get("registry_file") else ""))
+    docs = [d for d in rep["docs"]]
+    found = [d for d in docs if d["status"] in ("saved", "existing")]
+    missing = [d for d in docs if d["status"] in ("missing", "failed")]
+    cnt = {"confirmed": 0, "suspect": 0, "wrong": 0}
+    for d in found:
+        if d.get("verdict") in cnt:
+            cnt[d["verdict"]] += 1
+    sev_cnt = {s: sum(1 for x in rep["concerns"] if x[0] == s) for s in ("HIGH", "MED", "LOW")}
+    L.append("")
+    if not rep["valid_code"]:
+        L.append("SUMMARY: invalid ASX code; nothing downloaded.")
+    else:
+        L.append(f"SUMMARY: {len(found)} document(s) found, {len(missing)} missing. "
+                 f"Checked: {cnt['confirmed']} confirmed, {cnt['suspect']} suspect, {cnt['wrong']} wrong. "
+                 f"Concerns: {sev_cnt['HIGH']} high, {sev_cnt['MED']} medium, {sev_cnt['LOW']} low.")
+    L.append("")
+    L.append("DOCUMENTS")
+    L.append("-" * 78)
+    if not docs:
+        L.append("  (none requested or searched)")
+    for d in docs:
+        tag = {"saved": "FOUND", "existing": "EXISTS", "missing": "MISSING", "failed": "FAILED"}[d["status"]]
+        v = (d.get("verdict") or "not checked").upper()
+        if d["status"] in ("missing", "failed"):
+            L.append(f"  {d['kind']:<4} {d['year']}  {tag}")
+        else:
+            pg = f"{d['pages']} pp, " if d.get("pages") else ""
+            sz = f"{d['size'] / 1e6:.1f} MB" if d.get("size") else ""
+            L.append(f"  {d['kind']:<4} {d['year']}  {tag:<7} {d['file']}  ({pg}{sz})  {v}" + ("  [FALLBACK]" if d.get("fallback") else ""))
+            if d.get("headline"):
+                L.append(f"            headline: {d['headline'][:100]}")
+            ex = d.get("extras") or {}
+            if d["kind"] == "NOM" and ex.get("meeting_date"):
+                L.append(f"            meeting: {ex['meeting_date']} {ex.get('meeting_weekday_printed') or ''} {ex.get('meeting_time') or ''} {ex.get('meeting_venue') or ''}".rstrip())
+            if d["kind"] == "AR" and ex.get("contents_page_pdf") is not None:
+                L.append(f"            remuneration report p{ex.get('remuneration_report_page_printed') or '?'}, governance p{ex.get('corporate_governance_page_printed') or '?'} (printed page numbers from the contents page)")
+    L.append("")
+    L.append("CONCERNS (worst first)")
+    L.append("-" * 78)
+    if not rep["concerns"]:
+        L.append("  None. Every requested document was found and confirmed.")
+    for sev, t in rep["concerns"]:
+        L.append(f"  [{sev}] {t}")
+    if rep["trials"]:
+        L.append("")
+        L.append("HOW EACH DOCUMENT WAS CHOSEN (candidates tried, in order)")
+        L.append("-" * 78)
+        for k, tr in rep["trials"].items():
+            L.append(f"  {k}: {len(tr)} candidate(s) tried")
+            for i, t in enumerate(tr, 1):
+                case = f" [{t['case']}]" if t.get("case") else ""
+                L.append(f"    {i}. \"{t['headline'][:80]}\"{case} {t['size'] / 1e6:.1f} MB -> {t['outcome']}")
+    L.append("")
+    L.append("Notes: CONFIRMED means the file's own text matched the company (name or ABN), the period and the document type. "
+             "It does not prove every page is present. SUSPECT/WRONG files are still saved so you can open them; "
+             "the original program would not have told you.")
+    L.append(f"{APP_NAME} {APP_VERSION}. For personal use; ASX terms apply to automated retrieval.")
+    return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+class SourceFinderApp:
+    def __init__(self, root):
+        self.root = root
+        root.title(f"{APP_NAME}  -  find, download and check FY pack documents")
+        root.geometry("980x780")
+        root.minsize(860, 640)
+        APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.download_dir = DEFAULT_DOWNLOAD_DIR
+        self.task_queue = queue.Queue()
+        self.running = False
+        self.reports = []
+        self._main_thread = threading.current_thread()
+        self._build_ui()
+        self._load_settings()
+        if CS is None:
+            self._log(f"Identity checker not available ({CS_ERROR}); downloads will not be checked.", "error")
+
+    def _build_ui(self):
+        f = ttk.Frame(self.root, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+        inp = ttk.LabelFrame(f, text="1. What do you want?", padding=10)
+        inp.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(inp, text="ASX code:").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.code_var = tk.StringVar()
+        ttk.Entry(inp, textvariable=self.code_var, width=30).grid(row=0, column=1, sticky=tk.W, padx=5)
+        ttk.Label(inp, text="e.g. ORG   (several codes: ORG, TCL, GYG)").grid(row=0, column=2, sticky=tk.W)
+        ttk.Label(inp, text="Meeting year:").grid(row=1, column=0, sticky=tk.W, pady=2)
+        yr = ttk.Frame(inp)
+        yr.grid(row=1, column=1, sticky=tk.W, padx=5)
+        cy = datetime.now().year
+        self.end_year = tk.IntVar(value=cy)
+        self.back_years = tk.IntVar(value=2)
+        ttk.Spinbox(yr, from_=2005, to=cy + 1, textvariable=self.end_year, width=7).pack(side=tk.LEFT)
+        ttk.Label(yr, text="  plus earlier annual reports:").pack(side=tk.LEFT)
+        ttk.Spinbox(yr, from_=0, to=6, textvariable=self.back_years, width=4).pack(side=tk.LEFT, padx=3)
+        ttk.Label(inp, text="(governance statement and notice are for the meeting year only)").grid(row=1, column=2, sticky=tk.W)
+        ttk.Label(inp, text="Save to folder:").grid(row=2, column=0, sticky=tk.W, pady=2)
+        dr = ttk.Frame(inp)
+        dr.grid(row=2, column=1, columnspan=2, sticky=tk.EW, padx=5)
+        self.dir_var = tk.StringVar(value=str(self.download_dir))
+        ttk.Entry(dr, textvariable=self.dir_var, width=60).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(dr, text="Browse...", command=self._browse_dir).pack(side=tk.LEFT, padx=5)
+        inp.columnconfigure(2, weight=1)
+
+        opt = ttk.LabelFrame(f, text="2. Documents to retrieve", padding=10)
+        opt.pack(fill=tk.X, pady=(0, 8))
+        self.v_ar = tk.BooleanVar(value=True)
+        self.v_cgs = tk.BooleanVar(value=True)
+        self.v_nom = tk.BooleanVar(value=True)
+        self.v_vi = tk.BooleanVar(value=False)
+        self.v_check = tk.BooleanVar(value=True)
+        self.v_verify = tk.BooleanVar(value=True)
+        self.v_skip = tk.BooleanVar(value=True)
+        r = ttk.Frame(opt)
+        r.pack(fill=tk.X)
+        ttk.Checkbutton(r, text="Annual reports", variable=self.v_ar).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r, text="Corporate governance statement", variable=self.v_cgs).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r, text="Notice of meeting", variable=self.v_nom).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r, text="ASA VI / AGM reports (earlier years, not checked)", variable=self.v_vi).pack(side=tk.LEFT)
+        r2 = ttk.Frame(opt)
+        r2.pack(fill=tk.X, pady=(6, 0))
+        ttk.Checkbutton(r2, text="Check each file (company name / ABN, period, document type)", variable=self.v_check).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r2, text="Reject tiny files", variable=self.v_verify).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r2, text="Keep files already in the folder", variable=self.v_skip).pack(side=tk.LEFT)
+
+        b = ttk.Frame(f)
+        b.pack(fill=tk.X, pady=(0, 8))
+        self.start_btn = ttk.Button(b, text="3. Start", command=self._start)
+        self.start_btn.pack(side=tk.LEFT, padx=4)
+        self.stop_btn = ttk.Button(b, text="Stop", command=self._stop, state=tk.DISABLED)
+        self.stop_btn.pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Open folder", command=self._open_folder).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Open report", command=self._open_report).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Clear log", command=lambda: self.log_text.delete(1.0, tk.END)).pack(side=tk.LEFT, padx=4)
+
+        pf = ttk.Frame(f)
+        pf.pack(fill=tk.X, pady=(0, 6))
+        self.progress_var = tk.DoubleVar()
+        ttk.Progressbar(pf, variable=self.progress_var, maximum=100).pack(fill=tk.X)
+        self.status_var = tk.StringVar(value="Ready")
+        ttk.Label(pf, textvariable=self.status_var).pack(anchor=tk.W)
+
+        lf = ttk.LabelFrame(f, text="Log and report", padding=4)
+        lf.pack(fill=tk.BOTH, expand=True)
+        self.log_text = tk.Text(lf, height=18, wrap=tk.WORD, font=("Consolas", 9))
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(lf, orient=tk.VERTICAL, command=self.log_text.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.log_text.config(yscrollcommand=sb.set)
+        self.summary_var = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.summary_var, font=("Segoe UI", 9, "bold")).pack(anchor=tk.W, pady=4)
+
+    # ---- settings / helpers
+    def _browse_dir(self):
+        p = filedialog.askdirectory(initialdir=self.dir_var.get())
+        if p:
+            self.dir_var.set(p)
+
+    def _load_settings(self):
+        f = APP_DATA_DIR / "source_finder_settings.json"
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            self.dir_var.set(d.get("download_dir", self.dir_var.get()))
+        except Exception:
+            pass
+
+    def _save_settings(self):
+        try:
+            (APP_DATA_DIR / "source_finder_settings.json").write_text(json.dumps({"download_dir": self.dir_var.get()}), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _log(self, msg, level="info"):
+        """Safe from any thread: worker threads queue the message for the window thread."""
+        if threading.current_thread() is not self._main_thread:
+            self.task_queue.put(("log", (msg, level)))
+            return
+        ts = datetime.now().strftime("%H:%M:%S")
+        pre = {"info": "-", "warning": "!", "error": "X", "success": "+"}.get(level, "-")
+        self.log_text.insert(tk.END, f"[{ts}] {pre} {msg}\n")
+        self.log_text.see(tk.END)
+
+    def _open_path(self, p):
+        try:
+            if sys.platform == "win32":
+                os.startfile(p)
+            elif sys.platform == "darwin":
+                subprocess.run(["open", str(p)])
+            else:
+                subprocess.run(["xdg-open", str(p)])
+        except Exception as e:
+            messagebox.showwarning("Open", f"Could not open {p}: {e}")
+
+    def _open_folder(self):
+        Path(self.dir_var.get()).mkdir(parents=True, exist_ok=True)
+        self._open_path(self.dir_var.get())
+
+    def _open_report(self):
+        files = [r["report_file"] for r in self.reports if r.get("report_file")]
+        if files:
+            self._open_path(files[-1])
+        else:
+            messagebox.showinfo("Report", "No report yet. Run a search first.")
+
+    # ---- run
+    def _start(self):
+        codes = [c.strip().upper() for c in re.split(r"[,\s;]+", self.code_var.get()) if c.strip()]
+        bad = [c for c in codes if not re.fullmatch(r"[A-Z0-9]{2,6}", c)]
+        if not codes or bad:
+            messagebox.showwarning("ASX code", "Enter one or more ASX codes (2 to 6 letters or digits), e.g. ORG." + (f"\nNot valid: {', '.join(bad)}" if bad else ""))
+            return
+        try:
+            end_y, back = int(self.end_year.get()), int(self.back_years.get())
+        except Exception:
+            messagebox.showwarning("Year", "Enter a valid meeting year.")
+            return
+        opts = Options(self.v_ar.get(), self.v_cgs.get(), self.v_nom.get(), self.v_vi.get(), self.v_check.get(),
+                       self.v_verify.get(), self.v_skip.get())
+        if not opts.types():
+            messagebox.showwarning("Documents", "Tick at least one document type.")
+            return
+        try:
+            d = Path(self.dir_var.get())
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror("Folder", f"Cannot use that folder: {e}")
+            return
+        self._save_settings()
+        self.running = True
+        self.reports = []
+        self.start_btn.config(state=tk.DISABLED)
+        self.stop_btn.config(state=tk.NORMAL)
+        self.progress_var.set(0)
+        self.summary_var.set("")
+        self.eng = SourceFinder(d, opts, log=self._log, status=lambda m: self.task_queue.put(("status", m)),
+                                progress=lambda p: self.task_queue.put(("progress", p)),
+                                should_stop=lambda: not self.running)
+        threading.Thread(target=self._worker, args=(codes, max(2000, end_y - back), end_y), daemon=True).start()
+        self.root.after(100, self._poll)
+
+    def _worker(self, codes, start_y, end_y):
+        try:
+            reps = self.eng.run(codes, start_y, end_y)
+            self.task_queue.put(("done", reps))
+        except Exception as e:
+            self.task_queue.put(("log", (f"Unexpected error: {e}", "error")))
+            self.task_queue.put(("done", getattr(self.eng, "reports", [])))
+
+    def _stop(self):
+        self.running = False
+        self._log("Stopping after the current download...", "warning")
+
+    def _poll(self):
+        try:
+            while True:
+                kind, data = self.task_queue.get_nowait()
+                if kind == "log":
+                    self._log(*data)
+                elif kind == "status":
+                    self.status_var.set(data)
+                elif kind == "progress":
+                    self.progress_var.set(data)
+                elif kind == "done":
+                    self._finished(data)
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def _finished(self, reps):
+        self.running = False
+        self.reports = reps
+        self.start_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
+        self.progress_var.set(100)
+        self.status_var.set("Complete")
+        for rep in reps:
+            self.log_text.insert(tk.END, "\n" + rep.get("text", "") + "\n")
+        self.log_text.see(tk.END)
+        high = sum(1 for r in reps for s, _ in r["concerns"] if s == "HIGH")
+        med = sum(1 for r in reps for s, _ in r["concerns"] if s == "MED")
+        self.summary_var.set(f"Done: {len(reps)} company report(s). High concerns: {high}, medium: {med}. Reports are saved in the folder as <CODE>_source_report.txt")
+
+
+# ---------------------------------------------------------------------------
+# Command line (no window): python asx_source_finder.py --cli --code ORG --year 2026
+# ---------------------------------------------------------------------------
+def cli(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="asx_source_finder", description="Find, download and check FY pack documents for ASX codes (no window).")
+    ap.add_argument("--cli", action="store_true")
+    ap.add_argument("--code", required=True, help="ASX code(s), comma separated")
+    ap.add_argument("--year", type=int, required=True, help="meeting year")
+    ap.add_argument("--back", type=int, default=2, help="how many earlier annual reports (default 2)")
+    ap.add_argument("--types", default="AR,CGS,NOM", help="comma list from AR,CGS,NOM,VI")
+    ap.add_argument("--dir", required=True)
+    ap.add_argument("--no-check", action="store_true")
+    ap.add_argument("--redownload", action="store_true", help="download even if the file exists")
+    ap.add_argument("--check-only", action="store_true",
+                    help="no ASX search or download: check the <CODE>_<year>_<KIND>.pdf files already in --dir and write the report")
+    a = ap.parse_args(argv)
+    t = {x.strip().upper() for x in a.types.split(",")}
+    opts = Options("AR" in t, "CGS" in t, "NOM" in t, "VI" in t, not a.no_check, True, not a.redownload)
+    eng = SourceFinder(Path(a.dir), opts)
+    if a.check_only:
+        class _Offline:
+            def verify_asx_code(self, c, y): return True
+            def search_announcements(self, c, y): return []
+            def fetch_pdf_bytes(self, u): return None
+        eng.client, eng.offline = _Offline(), True
+        opts.skip_existing, opts.check = True, True
+    reps = eng.run([c.strip().upper() for c in a.code.split(",") if c.strip()], a.year - a.back, a.year)
+    for r in reps:
+        print("\n" + r.get("text", ""))
+    return 0
+
+
+def main():
+    if "--cli" in sys.argv:
+        sys.exit(cli(sys.argv[1:]))
+    if tk is None:
+        print("The window needs tkinter. Use --cli instead (see --help).")
+        sys.exit(2)
+    root = tk.Tk()
+    try:
+        st = ttk.Style()
+        for th in ("vista", "aqua"):
+            if th in st.theme_names():
+                st.theme_use(th)
+                break
+    except Exception:
+        pass
+    SourceFinderApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
