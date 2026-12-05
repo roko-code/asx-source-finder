@@ -1,0 +1,128 @@
+name: Build ASX Source Finder (Mac DMG + Windows EXE)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'asx_source_finder.py'
+      - 'check_sources.py'
+      - 'reference/company_registry_seed.csv'
+      - 'requirements.txt'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+  release:
+    types: [published]
+
+jobs:
+  build-macos:
+    name: Build macOS app and DMG
+    runs-on: macos-latest        # Apple Silicon runner: the app runs on Apple Silicon Macs
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Compile check
+        run: python -m py_compile asx_source_finder.py check_sources.py
+
+      - name: Build app with PyInstaller
+        run: |
+          pyinstaller --name "ASX_Source_Finder" --windowed --onedir --clean --noconfirm \
+            --add-data "reference/company_registry_seed.csv:reference" \
+            --hidden-import check_sources --hidden-import bs4 --hidden-import bs4.builder._parser \
+            --hidden-import tkinter --collect-submodules pypdf \
+            asx_source_finder.py
+
+      - name: Smoke test (checker and company list are inside the app, no internet needed)
+        run: |
+          mkdir -p smoke
+          dist/ASX_Source_Finder.app/Contents/MacOS/ASX_Source_Finder --cli --check-only --code GYG --year 2026 --dir smoke
+          test -f smoke/GYG_source_report.txt
+          grep -q "GUZMAN Y GOMEZ" smoke/GYG_source_report.txt
+
+      - name: Create DMG and zip
+        run: |
+          hdiutil create -volname "ASX Source Finder" \
+            -srcfolder dist/ASX_Source_Finder.app \
+            -ov -format UDZO \
+            ASX_Source_Finder-macos.dmg
+          ditto -c -k --keepParent dist/ASX_Source_Finder.app ASX_Source_Finder-macos.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASX_Source_Finder-macos
+          path: |
+            ASX_Source_Finder-macos.dmg
+            ASX_Source_Finder-macos.zip
+          retention-days: 30
+
+      - name: Upload to Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ASX_Source_Finder-macos.dmg
+            ASX_Source_Finder-macos.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-windows:
+    name: Build Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Compile check
+        shell: pwsh
+        run: python -m py_compile asx_source_finder.py check_sources.py
+
+      - name: Build exe with PyInstaller
+        shell: pwsh
+        run: pyinstaller --name ASX_Source_Finder --windowed --onefile --clean --noconfirm --add-data "reference\company_registry_seed.csv;reference" --hidden-import check_sources --hidden-import bs4 --hidden-import bs4.builder._parser --hidden-import tkinter --collect-submodules pypdf asx_source_finder.py
+
+      - name: Smoke test (checker and company list are inside the exe, no internet needed)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path smoke | Out-Null
+          Start-Process -FilePath ".\dist\ASX_Source_Finder.exe" -ArgumentList "--cli","--check-only","--code","GYG","--year","2026","--dir","smoke" -Wait -NoNewWindow
+          if (-not (Test-Path smoke\GYG_source_report.txt)) { throw "no report written" }
+          if (-not (Select-String -Path smoke\GYG_source_report.txt -Pattern "GUZMAN Y GOMEZ" -Quiet)) { throw "checker or company list not bundled" }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASX_Source_Finder-windows
+          path: dist/ASX_Source_Finder.exe
+          retention-days: 30
+
+      - name: Upload to Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ASX_Source_Finder.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
