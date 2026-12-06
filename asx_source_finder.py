@@ -513,7 +513,7 @@ class _LogAdapter:
 
 
 class Options:
-    def __init__(self, ar=True, cgs=True, nom=True, vi=False, check=True, verify_pdfs=True, skip_existing=True):
+    def __init__(self, ar=True, cgs=True, nom=True, vi=True, check=True, verify_pdfs=True, skip_existing=True):
         self.ar, self.cgs, self.nom, self.vi = ar, cgs, nom, vi
         self.check, self.verify_pdfs, self.skip_existing = check, verify_pdfs, skip_existing
 
@@ -837,9 +837,15 @@ class SourceFinder:
 
             if self.opts.vi and not self.should_stop():
                 self._status(f"{code}: ASA VI / AGM reports...")
-                vi = self._download_vi_reports(code, end_y)
-                self._doc(rep, "VI", end_y, "saved" if vi else "missing", file=(str(vi) if vi else ""),
-                          note="ASA material for earlier years; not identity-checked")
+                try:
+                    vi = self._download_vi_reports(code, end_y)
+                except Exception as e:
+                    vi = None
+                    self._log(f"{code}: ASA VI/AGM download failed: {e}", "warning")
+                files = sorted(p.name for p in (self.download_dir / "vi_reports").glob(f"{code}_*.pdf")) if vi else []
+                self._doc(rep, "VI", end_y, "saved" if vi else "missing",
+                          file=(f"vi_reports{os.sep} ({len(files)} file(s): " + ", ".join(f.replace(code + "_", "").replace(".pdf", "") for f in files) + ")") if vi else "",
+                          note="ASA material for the 5 years before the meeting year; not identity-checked")
                 tick()
             self._finish_report(rep)
         try:
@@ -983,7 +989,9 @@ def assess(rep):
             extra = {"AR": "No announcement with an annual-report type headline produced a valid PDF." + (" It may not be published yet." if y == end else ""),
                      "CGS": "No governance-statement announcement was found; the statement may be inside the annual report (check the AR contents page).",
                      "NOM": "No notice-of-meeting announcement was found for this meeting year (it may not be lodged yet).",
-                     "VI": "Nothing found on the ASA company page for earlier years."}.get(k, "")
+                     "VI": "Nothing found on the ASA company page for the 5 years before the meeting year (not all companies have ASA reports)."}.get(k, "")
+            if k == "VI":
+                sev = "LOW"
             if rep.get("offline"):
                 sev, extra = "MED", "There is no such file in the folder (check-only mode did not search ASX)."
             C.append((sev, f"MISSING {label}. {extra}"))
@@ -1144,11 +1152,11 @@ class SourceFinderApp:
         yr.grid(row=1, column=1, sticky=tk.W, padx=5)
         cy = datetime.now().year
         self.end_year = tk.IntVar(value=cy)
-        self.back_years = tk.IntVar(value=2)
+        self.back_years = tk.IntVar(value=4)
         ttk.Spinbox(yr, from_=2005, to=cy + 1, textvariable=self.end_year, width=7).pack(side=tk.LEFT)
         ttk.Label(yr, text="  plus earlier annual reports:").pack(side=tk.LEFT)
-        ttk.Spinbox(yr, from_=0, to=6, textvariable=self.back_years, width=4).pack(side=tk.LEFT, padx=3)
-        ttk.Label(inp, text="(governance statement and notice are for the meeting year only)").grid(row=1, column=2, sticky=tk.W)
+        ttk.Spinbox(yr, from_=0, to=10, textvariable=self.back_years, width=4).pack(side=tk.LEFT, padx=3)
+        ttk.Label(inp, text="(annual reports: meeting year + this many earlier; governance statement and notice: latest only)").grid(row=1, column=2, sticky=tk.W)
         ttk.Label(inp, text="Save to folder:").grid(row=2, column=0, sticky=tk.W, pady=2)
         dr = ttk.Frame(inp)
         dr.grid(row=2, column=1, columnspan=2, sticky=tk.EW, padx=5)
@@ -1162,7 +1170,7 @@ class SourceFinderApp:
         self.v_ar = tk.BooleanVar(value=True)
         self.v_cgs = tk.BooleanVar(value=True)
         self.v_nom = tk.BooleanVar(value=True)
-        self.v_vi = tk.BooleanVar(value=False)
+        self.v_vi = tk.BooleanVar(value=True)
         self.v_check = tk.BooleanVar(value=True)
         self.v_verify = tk.BooleanVar(value=True)
         self.v_skip = tk.BooleanVar(value=True)
@@ -1171,7 +1179,7 @@ class SourceFinderApp:
         ttk.Checkbutton(r, text="Annual reports", variable=self.v_ar).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r, text="Corporate governance statement", variable=self.v_cgs).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r, text="Notice of meeting", variable=self.v_nom).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(r, text="ASA VI / AGM reports (earlier years, not checked)", variable=self.v_vi).pack(side=tk.LEFT)
+        ttk.Checkbutton(r, text="ASA VI / AGM reports (up to 5 earlier years; not checked)", variable=self.v_vi).pack(side=tk.LEFT)
         r2 = ttk.Frame(opt)
         r2.pack(fill=tk.X, pady=(6, 0))
         ttk.Checkbutton(r2, text="Check each file (company name / ABN, period, document type)", variable=self.v_check).pack(side=tk.LEFT, padx=(0, 14))
@@ -1346,8 +1354,8 @@ def cli(argv):
     ap.add_argument("--cli", action="store_true")
     ap.add_argument("--code", required=True, help="ASX code(s), comma separated")
     ap.add_argument("--year", type=int, required=True, help="meeting year")
-    ap.add_argument("--back", type=int, default=2, help="how many earlier annual reports (default 2)")
-    ap.add_argument("--types", default="AR,CGS,NOM", help="comma list from AR,CGS,NOM,VI")
+    ap.add_argument("--back", type=int, default=4, help="how many earlier annual reports in addition to the meeting year (default 4, so 5 in all)")
+    ap.add_argument("--types", default="AR,CGS,NOM,VI", help="comma list from AR,CGS,NOM,VI (default all four)")
     ap.add_argument("--dir", required=True)
     ap.add_argument("--no-check", action="store_true")
     ap.add_argument("--redownload", action="store_true", help="download even if the file exists")
