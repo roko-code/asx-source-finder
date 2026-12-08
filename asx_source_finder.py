@@ -911,6 +911,10 @@ class SourceFinder:
     # ---- ASA VI download (unchanged from the original program)
     def _download_vi_reports(self, ticker: str, target_year: int) -> str | None:
         """Download VI/AGM/EGM reports from ASA website."""
+        if self.offline:
+            # check-only mode: no web access; report on any VI files already in the folder
+            vdir = self.download_dir / "vi_reports"
+            return str(vdir) if vdir.exists() and any(vdir.glob(f"{ticker}_*.pdf")) else None
         ASA_BASE_URL = "https://www.australianshareholders.com.au"
         HEADERS = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
