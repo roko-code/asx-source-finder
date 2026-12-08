@@ -5,8 +5,10 @@ ASX Source Finder: find, download and CHECK the documents an ASX company's FY pa
 Enter an ASX code, tick the document types (annual report, corporate governance statement, notice of meeting,
 optionally ASA VI/AGM reports), choose a folder. The program downloads the documents from ASX announcements,
 checks each file with check_sources.py (company name or ABN, period, document type; local, no network, no AI),
-tries the next candidate when a file is not confirmed, and writes <CODE>_source_report.txt in the folder with
-the concerns and any missing documents.
+tries the next candidate when a file is not confirmed, and writes <CODE>_source_report.txt (for people) and
+<CODE>_source_report.json (for a later program or LLM step) in the folder with the concerns, the missing documents
+and a needs_follow_up list. If the remuneration report is not found in an annual report, it also searches ASX for a
+separate remuneration report.
 
 Windows or Mac window:   python asx_source_finder.py
 Without a window:        python asx_source_finder.py --cli --code ORG --year 2026 --dir C:\\temp\\out
@@ -187,21 +189,6 @@ AR_SELECTION_CASES = [
     },
 ]
 
-# Exceptional companies: data spread across multiple reports
-# Type "split_remuneration" = remuneration report filed separately from AR
-EXCEPTIONAL_COMPANIES = {
-    "BHP": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "RIO": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "TCL": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "NAB": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "WBC": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "ANZ": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "WES": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "CSL": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report"},
-    "CSC": {"type": "split_remuneration", "description": "Remuneration report filed separately from annual report as Management Information Circular"},
-}
-
-
 # ---------------------------------------------------------------------------
 # ASX Client
 # ---------------------------------------------------------------------------
@@ -373,6 +360,16 @@ def is_annual_report(headline: str) -> bool:
     return select_report_case(headline) is not None
 
 
+REM_HEADLINE = r"remuneration\s+report|compensation\s+(?:discussion|report)|(?:management\s+)?information\s+circular|proxy\s+(?:statement|circular)"
+
+
+def is_rem_report(headline: str) -> bool:
+    """A separate remuneration report: not an annual-report headline and not a notice of meeting."""
+    if not re.search(REM_HEADLINE, headline, re.I):
+        return False
+    return select_report_case(headline) is None and not re.search(NOM_PATTERN, headline, re.IGNORECASE)
+
+
 def is_cgs_report(headline: str) -> bool:
     """Check if announcement headline matches CGS patterns."""
     headline_lower = headline.lower()
@@ -465,7 +462,7 @@ except Exception as _e:            # the checker is optional: the finder still d
     CS_ERROR = str(_e)
 
 APP_NAME = "ASX Source Finder"
-APP_VERSION = "1.0 (3 Dec 2026)"
+APP_VERSION = "1.2 (7 Dec 2026)"
 RANK = {None: 0, "confirmed": 0, "suspect": 1, "wrong": 2}
 
 
@@ -513,22 +510,25 @@ class _LogAdapter:
 
 
 class Options:
-    def __init__(self, ar=True, cgs=True, nom=True, vi=True, check=True, verify_pdfs=True, skip_existing=True):
+    def __init__(self, ar=True, cgs=True, nom=True, vi=True, check=True, verify_pdfs=True, skip_existing=True, rem=True, company_folders=False):
         self.ar, self.cgs, self.nom, self.vi = ar, cgs, nom, vi
+        self.rem = rem
+        self.company_folders = company_folders   # v1.2: put each company's files in <folder>\<CODE>\ (window and --cli turn this on)
         self.check, self.verify_pdfs, self.skip_existing = check, verify_pdfs, skip_existing
 
     def types(self):
-        return [k for k, v in (("AR", self.ar), ("CGS", self.cgs), ("NOM", self.nom), ("VI", self.vi)) if v]
+        return [k for k, v in (("AR", self.ar), ("CGS", self.cgs), ("NOM", self.nom), ("VI", self.vi), ("REM", self.rem and self.ar)) if v]
 
 
 # ---------------------------------------------------------------------------
 # Engine (no GUI code: used by the window and by --cli)
 # ---------------------------------------------------------------------------
 class SourceFinder:
-    MAX_TRIES = {"AR": 3, "CGS": 3, "NOM": 5}
+    MAX_TRIES = {"AR": 3, "CGS": 3, "NOM": 5, "REM": 3}
 
     def __init__(self, download_dir, opts, log=None, status=None, progress=None, should_stop=None):
-        self.download_dir = Path(download_dir)
+        self.base_dir = Path(download_dir)
+        self.download_dir = self.base_dir        # per company, set in run() when opts.company_folders
         self.opts = opts
         self._log_cb = log or (lambda m, lvl="info": print(f"[{lvl.upper()}] {m}"))
         self._status_cb = status or (lambda m: None)
@@ -536,11 +536,24 @@ class SourceFinder:
         self.should_stop = should_stop or (lambda: False)
         self.client = ASXClient(_LogAdapter(self._log))
         self._ann_cache = {}
-        self.work_dir = self.download_dir / "_work"
+        self.work_dir = self.base_dir / "_work"
         self.reports = []
         self.offline = False
 
     # ---- plumbing
+    def _company_dir(self, code):
+        """Folder for one company's downloads, reports and vi_reports subfolder.
+        <base>/<CODE> when company_folders is on; the base folder itself when it is already named for the code
+        (e.g. inputs/ORG), or when it already holds this company's files flat (older runs), so nothing is split."""
+        base = self.base_dir
+        if not self.opts.company_folders or base.name.upper() == code.upper():
+            return base
+        sub = base / code
+        if not sub.exists() and any(base.glob(f"{code}_*.pdf")):
+            self._log(f"{code}: files for this company are already directly in {base}; using that folder (move them into {code}\\ to use company folders)", "warning")
+            return base
+        return sub
+
     def _log(self, msg, level="info"):
         self._log_cb(msg, level)
 
@@ -595,7 +608,8 @@ class SourceFinder:
                 "corporate_governance_page_printed", "cg_statement_separate", "page_offset_pdf_minus_printed",
                 "cover_letter_attachments", "cover_letter_detected", "combined_cgs_4g", "meeting_date",
                 "meeting_weekday_printed", "meeting_time", "meeting_venue", "meeting_type", "other_entities",
-                "encrypted"]
+                "encrypted", "remuneration_report_pdf_page_found", "remuneration_report_located_by",
+                "remuneration_scan_complete", "rem_separate_evidence"]
         return {k: r.get(k) for k in keys}
 
     def _doc(self, rep, kind, year, status, **kw):
@@ -617,7 +631,7 @@ class SourceFinder:
         r = item.get("result")
         v = (r or {}).get("verdict")
         fb = item["fallback"]
-        d = self._doc(rep, spec["kind"], item["lyear"], "saved", file=name, headline=item["cand"]["headline"],
+        d = self._doc(rep, spec["kind"], item["lyear"], "saved", file=name, headline=item["cand"]["headline"], url=item["cand"]["url"],
                       case=item["case"], fallback=fb, pages=item["pages"], size=item["size"], verdict=v,
                       reasons=list((r or {}).get("reasons") or []), warnings=list((r or {}).get("warnings") or []),
                       info=list((r or {}).get("info") or []), extras=self._extras(r), note=note,
@@ -665,7 +679,7 @@ class SourceFinder:
                 continue
             tries += 1
             self._status(f"{code} {tgt}: downloading {kind} (candidate {tries})...")
-            t = {"headline": cand["headline"], "size": cand["size"], "case": cand["case"], "outcome": ""}
+            t = {"headline": cand["headline"], "size": cand["size"], "case": cand["case"], "url": cand["url"], "outcome": ""}
             trials.append(t)
             data = self.client.fetch_pdf_bytes(cand["url"])
             if not (data and data.startswith(b"%PDF")):
@@ -741,6 +755,41 @@ class SourceFinder:
                 "label_fn": lambda c, data: (y, "searched year", None), "validate_fn": validate,
                 "fallback_fn": lambda case: False}
 
+    def _spec_rem(self, code, y):
+        def validate(c, data):
+            pages, size, _ = verify_pdf(data, 0, 0)
+            return pages, size, pages > 0, "no readable pages"
+        return {"kind": "REM", "ck_kind": "REM", "target_year": y, "enforce_year": False,
+                "name_fn": lambda ly, case: f"{code}_{ly}_REM.pdf",
+                "label_fn": lambda c, data: (y, "searched year", None), "validate_fn": validate,
+                "fallback_fn": lambda case: False}
+
+    def _rem_followup(self, rep, ctx, code, y, ar_doc):
+        """The checker did not find a remuneration report in this annual report (by contents or by scan):
+        look for a separate remuneration report announcement for the same year."""
+        if not self.opts.rem or self.should_stop():
+            return None
+        if ar_doc["status"] not in ("saved", "existing") or ar_doc.get("verdict") == "wrong":
+            return None
+        ex = ar_doc.get("extras") or {}
+        if "remuneration_report_located_by" not in ex or ex.get("remuneration_report_located_by"):
+            return None  # not checked, or already located inside the annual report
+        self._status(f"{code} {y}: remuneration report not found in the annual report; searching ASX for a separate one...")
+        ar_url = ar_doc.get("url") or ""
+        cands = []
+        for a in self._ann(code, y):
+            h = a.get("headline", "")
+            if is_rem_report(h):
+                c = self._cand(a, y)
+                if c["url"] and c["url"] != ar_url:
+                    cands.append(c)
+        cands.sort(key=lambda c: (0 if re.search(r"remuneration\s+report", c["headline"], re.I) else 1, -c["size"]))
+        doc = self._acquire(rep, ctx, self._spec_rem(code, y), cands)
+        doc["for_ar"] = ar_doc.get("file", "")
+        if doc["status"] == "missing":
+            self._log(f"{code} REM {y}: no separate remuneration report found" + (f" ({len(cands)} candidate headlines)" if cands else ""), "warning")
+        return doc
+
     def _spec_nom(self, code, y):
         def label(c, data):
             ly, basis = label_nom_year(c["headline"], c["search_year"], data)
@@ -771,6 +820,7 @@ class SourceFinder:
                    "_names": set(), "ctx": None, "name": "", "report_file": "", "valid_code": True,
                    "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "types": self.opts.types(), "offline": self.offline}
             self.reports.append(rep)
+            self.download_dir = self._company_dir(code)
             self._status(f"{code}: starting...")
             ctx = {"company_name": None, "abn": None, "alts": [], "registry_file": None, "info": [], "warnings": [],
                    "map": {}, "names": {}}
@@ -789,6 +839,7 @@ class SourceFinder:
                 self._log(f"{code}: ASX returned no announcements for {end_y} (wrong code, or ASX could not be reached)", "error")
                 for _ in range(steps // max(1, len(codes)) - 1):
                     tick()
+                self.download_dir = self.base_dir        # a mistyped code does not get its own folder
                 self._finish_report(rep)
                 continue
 
@@ -809,6 +860,7 @@ class SourceFinder:
                     prio = {c["name"]: i for i, c in enumerate(AR_SELECTION_CASES)}
                     cands.sort(key=lambda c: (prio.get(c["case"], 99), -c["size"]))
                     doc = self._acquire(rep, ctx, self._spec_ar(code, y), cands)
+                    self._rem_followup(rep, ctx, code, y, doc)
                     if doc["status"] == "missing":
                         self._log(f"{code} AR {y}: no annual report found" + (f" ({len(cands)} candidate headlines)" if cands else " (no matching headlines)"), "warning")
                     tick()
@@ -848,6 +900,7 @@ class SourceFinder:
                           note="ASA material for the 5 years before the meeting year; not identity-checked")
                 tick()
             self._finish_report(rep)
+        self.download_dir = self.base_dir
         try:
             self.work_dir.rmdir()
         except OSError:
@@ -942,6 +995,7 @@ class SourceFinder:
     def _finish_report(self, rep):
         rep["concerns"] = assess(rep)
         text = render_report(rep, self)
+        self._write_json(rep)
         out = self.download_dir / f"{rep['code']}_source_report.txt"
         try:
             self.download_dir.mkdir(parents=True, exist_ok=True)
@@ -951,6 +1005,76 @@ class SourceFinder:
         except Exception as e:
             self._log(f"{rep['code']}: could not write report: {e}", "error")
         rep["text"] = text
+
+
+    def _write_json(self, rep):
+        out = self.download_dir / f"{rep['code']}_source_report.json"
+        try:
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(build_json(rep, self), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+            rep["json_file"] = str(out)
+        except Exception as e:
+            self._log(f"{rep['code']}: could not write the JSON report: {e}", "warning")
+
+
+# ---------------------------------------------------------------------------
+# Machine-readable report (for a later program or LLM step)
+# ---------------------------------------------------------------------------
+JSON_SCHEMA_VERSION = 1
+
+
+def build_json(rep, eng) -> dict:
+    """Everything a follow-up step needs: what was found, how sure the checker is, and what to chase."""
+    ctx, row = rep.get("ctx") or {}, rep.get("registry_row") or {}
+    docs, follow = [], []
+    for d in rep["docs"]:
+        key = f"{d['kind']} {d['year']}"
+        tr = rep["trials"].get(key) or []
+        docs.append({
+            "kind": d["kind"], "year": d["year"], "status": d["status"], "file": d.get("file") or "",
+            "verdict": d.get("verdict"), "fallback": bool(d.get("fallback")), "headline": d.get("headline") or "",
+            "url": d.get("url") or "", "pages": d.get("pages"), "size_bytes": d.get("size"),
+            "reasons": d.get("reasons") or [], "warnings": d.get("warnings") or [], "note": d.get("note") or "",
+            "for_annual_report": d.get("for_ar") or "", "extras": d.get("extras") or {},
+            "candidates_tried": [{k: t.get(k) for k in ("headline", "url", "size", "case", "outcome", "verdict", "year", "pages")} for t in tr],
+        })
+        issue = None
+        if d["status"] in ("missing", "failed"):
+            issue = "remuneration_report_missing" if d["kind"] == "REM" else "missing"
+        elif d.get("verdict") == "wrong":
+            issue = "wrong"
+        elif d.get("verdict") == "suspect":
+            issue = "suspect"
+        elif d.get("fallback"):
+            issue = "fallback"
+        if issue and d["kind"] != "VI":
+            follow.append({"kind": d["kind"], "year": d["year"], "issue": issue, "file": d.get("file") or "",
+                           "checker_reasons": d.get("reasons") or [], "note": d.get("note") or "",
+                           "candidates_tried": len(tr)})
+        ex = d.get("extras") or {}
+        if (d["kind"] == "AR" and d["status"] in ("saved", "existing") and "remuneration_report_located_by" in ex
+                and not ex.get("remuneration_report_located_by") and d.get("verdict") != "wrong"
+                and not any(x["kind"] == "REM" and x["year"] == d["year"] for x in rep["docs"])):
+            follow.append({"kind": "AR", "year": d["year"], "issue": "remuneration_report_not_located", "file": d.get("file") or "",
+                           "checker_reasons": [], "note": "not on the contents page, no heading found by scan, separate search not run", "candidates_tried": 0})
+    found = [d for d in rep["docs"] if d["status"] in ("saved", "existing")]
+    cnt = {v: sum(1 for d in found if d.get("verdict") == v) for v in ("confirmed", "suspect", "wrong")}
+    sev = {s: sum(1 for x in rep["concerns"] if x[0] == s) for s in ("HIGH", "MED", "LOW")}
+    return {
+        "schema_version": JSON_SCHEMA_VERSION, "tool": APP_NAME, "tool_version": APP_VERSION,
+        "generated": datetime.now().isoformat(timespec="seconds"),
+        "company": {"code": rep["code"], "name": rep.get("name") or "", "abn": ctx.get("abn"), "other_abns": list(ctx.get("alts") or []),
+                    "in_registry": bool(row), "country_of_incorporation": (row or {}).get("country_of_incorporation") or "",
+                    "foreign_incorporated": ((row or {}).get("foreign_incorporated") or "").upper() == "Y",
+                    "doc_profile": (row or {}).get("doc_profile_suggested") or ""},
+        "run": {"first_year": rep["start"], "meeting_year": rep["end"], "types": rep["types"], "folder": str(eng.download_dir),
+                "check_only": bool(rep.get("offline")), "checking": bool(eng.opts.check and CS), "valid_code": rep["valid_code"]},
+        "summary": {"found": len(found), "missing": sum(1 for d in rep["docs"] if d["status"] in ("missing", "failed")),
+                    **cnt, "concerns": {k.lower(): v for k, v in sev.items()}},
+        "documents": docs,
+        "needs_follow_up": follow,
+        "concerns": [{"severity": a, "text": b} for a, b in rep["concerns"]],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -985,11 +1109,15 @@ def assess(rep):
         k, y = d["kind"], d["year"]
         label = f"{k} {y}"
         if d["status"] == "missing":
-            sev = "HIGH" if ((k == "AR" and y == end) or k == "NOM") else "MED"
+            _ar = next((x for x in rep["docs"] if x["kind"] == "AR" and x["year"] == y), None) or {}
+            _ev = (_ar.get("extras") or {}).get("rem_separate_evidence")
+            rem_ev = (" The annual report says it is published separately: \"" + _ev[:120] + "\".") if _ev else ""
+            sev = "HIGH" if ((k in ("AR", "REM") and y == end) or k == "NOM") else "MED"
             extra = {"AR": "No announcement with an annual-report type headline produced a valid PDF." + (" It may not be published yet." if y == end else ""),
                      "CGS": "No governance-statement announcement was found; the statement may be inside the annual report (check the AR contents page).",
                      "NOM": "No notice-of-meeting announcement was found for this meeting year (it may not be lodged yet).",
-                     "VI": "Nothing found on the ASA company page for the 5 years before the meeting year (not all companies have ASA reports)."}.get(k, "")
+                     "VI": "Nothing found on the ASA company page for the 5 years before the meeting year (not all companies have ASA reports).",
+                     "REM": "The remuneration report was not found inside the annual report (contents page or heading scan) and no separate remuneration-report announcement produced a usable PDF." + rem_ev}.get(k, "")
             if k == "VI":
                 sev = "LOW"
             if rep.get("offline"):
@@ -1021,12 +1149,23 @@ def assess(rep):
             if ex.get("cover_letter_detected"):
                 C.append(("LOW", f"{who}: starts with an ASX cover letter; the report itself follows it (normal for results-day releases)."))
             if ex.get("contents_page_pdf") is None:
-                C.append(("MED", f"{who}: no contents page was found, so the remuneration report and governance statement page numbers could not be located (unusual layout)."))
-            else:
-                if ex.get("remuneration_report_page_printed") is None:
-                    C.append(("MED", f"{who}: the contents page has no remuneration report entry. It may be a separate document (the original program treated BHP, RIO, TCL, NAB, WBC, ANZ, WES, CSL and CSC this way)."))
-                if ex.get("corporate_governance_page_printed") is None and ex.get("cg_statement_separate") is not True:
-                    C.append(("LOW", f"{who}: no corporate governance entry on the contents page; the statement may be separate or online-only."))
+                C.append(("MED", f"{who}: no contents page was found, so printed page numbers for the remuneration report and governance statement could not be read from it (unusual layout)."))
+            elif ex.get("corporate_governance_page_printed") is None and ex.get("cg_statement_separate") is not True:
+                C.append(("LOW", f"{who}: no corporate governance entry on the contents page; the statement may be separate or online-only."))
+            by = ex.get("remuneration_report_located_by")
+            rem_docs = [x for x in rep["docs"] if x["kind"] == "REM" and x["year"] == y]
+            if by == "scan":
+                C.append(("LOW", f"{who}: the remuneration report is not listed on the contents page; its heading was found by scanning, at PDF page {ex.get('remuneration_report_pdf_page_found')}."))
+            elif by is None and "remuneration_report_located_by" in ex and v != "wrong":
+                part = "" if ex.get("remuneration_scan_complete") is not False else " (the scan stopped at its time limit, so it was only partial)"
+                if rem_docs:
+                    rd = rem_docs[0]
+                    if rd["status"] in ("saved", "existing"):
+                        C.append(("LOW", f"{who}: no remuneration report inside this annual report{part}; a separate remuneration report was found: {rd['file']} ({(rd.get('verdict') or 'not checked').upper()})."))
+                    # a missing separate report is reported as MISSING REM below
+                else:
+                    C.append(("HIGH" if y == end else "MED", f"{who}: the remuneration report was not found in this annual report (not on the contents page, and no matching heading by scan{part}). "
+                                                              "The search for a separate remuneration report was not run (that document type is switched off, or checking is off)."))
             if ex.get("cg_statement_separate") is True:
                 C.append(("LOW", f"{who}: the governance statement is a separate document from the annual report."))
         if k == "NOM" and v:
@@ -1092,8 +1231,22 @@ def render_report(rep, eng) -> str:
             ex = d.get("extras") or {}
             if d["kind"] == "NOM" and ex.get("meeting_date"):
                 L.append(f"            meeting: {ex['meeting_date']} {ex.get('meeting_weekday_printed') or ''} {ex.get('meeting_time') or ''} {ex.get('meeting_venue') or ''}".rstrip())
-            if d["kind"] == "AR" and ex.get("contents_page_pdf") is not None:
-                L.append(f"            remuneration report p{ex.get('remuneration_report_page_printed') or '?'}, governance p{ex.get('corporate_governance_page_printed') or '?'} (printed page numbers from the contents page)")
+            if d["kind"] == "AR" and ex:
+                by = ex.get("remuneration_report_located_by")
+                if by == "contents":
+                    rem_txt = f"remuneration report printed p{ex.get('remuneration_report_page_printed') or '?'} (from the contents page)"
+                elif by == "scan":
+                    rem_txt = f"remuneration report found by heading scan at PDF p{ex.get('remuneration_report_pdf_page_found')} (not on the contents page)"
+                elif "remuneration_report_located_by" in ex and d.get("verdict") != "wrong":
+                    rem_txt = "remuneration report NOT located in this file"
+                else:
+                    rem_txt = ""
+                cg_txt = f"governance printed p{ex.get('corporate_governance_page_printed') or '?'}" if ex.get("contents_page_pdf") is not None else ""
+                line = "; ".join(x for x in (rem_txt, cg_txt) if x)
+                if line:
+                    L.append("            " + line)
+            if d["kind"] == "REM" and d.get("for_ar"):
+                L.append(f"            separate remuneration report for {d['for_ar']}")
     L.append("")
     L.append("CONCERNS (worst first)")
     L.append("-" * 78)
@@ -1171,18 +1324,22 @@ class SourceFinderApp:
         self.v_cgs = tk.BooleanVar(value=True)
         self.v_nom = tk.BooleanVar(value=True)
         self.v_vi = tk.BooleanVar(value=True)
+        self.v_rem = tk.BooleanVar(value=True)
         self.v_check = tk.BooleanVar(value=True)
+        self.v_cf = tk.BooleanVar(value=True)
         self.v_verify = tk.BooleanVar(value=True)
         self.v_skip = tk.BooleanVar(value=True)
         r = ttk.Frame(opt)
         r.pack(fill=tk.X)
         ttk.Checkbutton(r, text="Annual reports", variable=self.v_ar).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r, text="Separate remuneration report (only if not in the annual report)", variable=self.v_rem).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r, text="Corporate governance statement", variable=self.v_cgs).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r, text="Notice of meeting", variable=self.v_nom).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r, text="ASA VI / AGM reports (up to 5 earlier years; not checked)", variable=self.v_vi).pack(side=tk.LEFT)
         r2 = ttk.Frame(opt)
         r2.pack(fill=tk.X, pady=(6, 0))
         ttk.Checkbutton(r2, text="Check each file (company name / ABN, period, document type)", variable=self.v_check).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(r2, text="One folder per company (<folder>\\<CODE>)", variable=self.v_cf).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r2, text="Reject tiny files", variable=self.v_verify).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r2, text="Keep files already in the folder", variable=self.v_skip).pack(side=tk.LEFT)
 
@@ -1278,7 +1435,7 @@ class SourceFinderApp:
             messagebox.showwarning("Year", "Enter a valid meeting year.")
             return
         opts = Options(self.v_ar.get(), self.v_cgs.get(), self.v_nom.get(), self.v_vi.get(), self.v_check.get(),
-                       self.v_verify.get(), self.v_skip.get())
+                       self.v_verify.get(), self.v_skip.get(), self.v_rem.get(), self.v_cf.get())
         if not opts.types():
             messagebox.showwarning("Documents", "Tick at least one document type.")
             return
@@ -1355,15 +1512,16 @@ def cli(argv):
     ap.add_argument("--code", required=True, help="ASX code(s), comma separated")
     ap.add_argument("--year", type=int, required=True, help="meeting year")
     ap.add_argument("--back", type=int, default=4, help="how many earlier annual reports in addition to the meeting year (default 4, so 5 in all)")
-    ap.add_argument("--types", default="AR,CGS,NOM,VI", help="comma list from AR,CGS,NOM,VI (default all four)")
+    ap.add_argument("--types", default="AR,CGS,NOM,VI,REM", help="comma list from AR,CGS,NOM,VI,REM (default all; REM = separate remuneration report, searched only when an annual report does not contain one)")
     ap.add_argument("--dir", required=True)
     ap.add_argument("--no-check", action="store_true")
+    ap.add_argument("--flat", action="store_true", help="put every company's files directly in --dir (default: --dir\\<CODE>)")
     ap.add_argument("--redownload", action="store_true", help="download even if the file exists")
     ap.add_argument("--check-only", action="store_true",
                     help="no ASX search or download: check the <CODE>_<year>_<KIND>.pdf files already in --dir and write the report")
     a = ap.parse_args(argv)
     t = {x.strip().upper() for x in a.types.split(",")}
-    opts = Options("AR" in t, "CGS" in t, "NOM" in t, "VI" in t, not a.no_check, True, not a.redownload)
+    opts = Options("AR" in t, "CGS" in t, "NOM" in t, "VI" in t, not a.no_check, True, not a.redownload, "REM" in t, not a.flat)
     eng = SourceFinder(Path(a.dir), opts)
     if a.check_only:
         class _Offline:

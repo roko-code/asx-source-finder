@@ -36,9 +36,9 @@ import unicodedata
 
 EXIT_OK, EXIT_SUSPECT, EXIT_USAGE, EXIT_GUARD, EXIT_WRONG = 0, 1, 2, 3, 4
 
-KINDS = ("AR", "NOM", "CGS", "APPENDIX_4G")
+KINDS = ("AR", "NOM", "CGS", "APPENDIX_4G", "REM")
 HELD_OUT_KINDS = ("VIR", "AGM")
-KIND_ALIASES = {"4G": "APPENDIX_4G", "APPENDIX4G": "APPENDIX_4G"}
+KIND_ALIASES = {"4G": "APPENDIX_4G", "APPENDIX4G": "APPENDIX_4G", "REMUNERATION": "REM", "REMREPORT": "REM"}
 
 SCAN_BUDGET_SECONDS = 45.0  # cap for the optional full-text section-start scan
 
@@ -1588,6 +1588,7 @@ def base_result(path):
         "corporate_governance_pdf_page_found": None,
         "remuneration_report_implied_offset": None, "corporate_governance_implied_offset": None,
         "remuneration_report_printed_unverified": None, "corporate_governance_printed_unverified": None,
+        "remuneration_report_located_by": None, "remuneration_scan_complete": None, "rem_separate_evidence": None,
         "cover_letter_attachments": [], "cover_letter_detected": False,
         # NOM extras
         "meeting_date": None, "meeting_weekday_printed": None, "meeting_weekday_computed": None,
@@ -1718,7 +1719,14 @@ def estimate_page_offset(doc, skip_pages, extra_samples):
     return None
 
 
-_REM_HEAD_RX = rx(r"^\W*(?:directors'?\s+)?remuneration\s+report\b")
+# Remuneration report in its many names: Australian "Remuneration Report", UK-style "Directors' Remuneration Report" /
+# "Report on Directors' Remuneration" / "Remuneration Committee Report", Canadian/US "Compensation Discussion and Analysis".
+REM_ANY = (r"(?:(?:directors'?\s+)?remuneration(?:\s+policy)?\s+(?:committee\s+)?report|report\s+on\s+(?:directors'?\s+)?remuneration|"
+           r"(?:remuneration|compensation)(?:\s+(?:and|&)\s+\w+){0,2}\s+committee\s+report|"
+           r"(?:people|nominations?|governance)\s+(?:and|&)\s+(?:remuneration|compensation)\s+committee\s+report|"
+           r"compensation\s+discussion\s+(?:and|&)\s+analysis|(?:statement\s+of\s+)?executive\s+compensation|compensation\s+report)")
+REM_CONTENTS_RX = rx(REM_ANY)
+_REM_HEAD_RX = rx(r"^\W*" + REM_ANY + r"\b")
 _CG_HEAD_RX = rx(r"^\W*corporate\s+governance(?:\s+statement)?\b")
 _DIR_HEAD_RX = rx(r"^\W*directors?'?s?'?\s+report\b")
 _CG_SEPARATE_RX = rx(r"(?:available|published|found|located|set\s+out|accessible|viewed?|can\s+be\s+(?:found|viewed|accessed))\s+(?:\w+\s+){0,3}?(?:on|at|via|from)\s+(?:our|the|its)?\s*(?:company'?s?\s+)?(?:website|web\s?site|www\.)|"
@@ -1727,7 +1735,9 @@ _CG_SEPARATE_RX = rx(r"(?:available|published|found|located|set\s+out|accessible
                      r"separate(?:ly)?\s+(?:from|to)\s+(?:this|the)\s+(?:annual|corporate)\s+report|released\s+in\s+conjunction\s+with")
 
 
-_HEAD_SQ = {id(_REM_HEAD_RX): ("remunerationreport", "directorsremunerationreport"),
+_HEAD_SQ = {id(_REM_HEAD_RX): ("remunerationreport", "directorsremunerationreport", "remunerationcommitteereport", "directorsremunerationcommitteereport",
+                        "reportonremuneration", "reportondirectorsremuneration", "compensationdiscussionandanalysis",
+                        "executivecompensation", "statementofexecutivecompensation", "compensationreport", "compensationcommitteereport"),
             id(_CG_HEAD_RX): ("corporategovernance",),
             id(_DIR_HEAD_RX): ("directorsreport", "directorreport")}
 
@@ -1773,6 +1783,16 @@ _REM_BODY_RX = rx(r"^the\s+(?:directors|board)\s+(?:present|submit|are\s+pleased
 def rem_body_start(text):
     lines = [flat(x) for x in text.split("\n") if flat(x)][:3]
     return any(_REM_BODY_RX.search(ln) for ln in lines)
+
+
+def rem_separate_in(text):
+    """Text near a mention of the remuneration report saying it is published separately / on the website."""
+    ft = flat(text)
+    for m in re.finditer(r"remuneration\s+report|compensation\s+discussion", ft, re.I):
+        win = ft[max(0, m.start() - 250): m.end() + 300]
+        if _CG_SEPARATE_RX.search(win):
+            return flat(win)[:160]
+    return None
 
 
 def cg_separate_in(text):
@@ -2307,8 +2327,23 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
         else:
             V.s("no Appendix 4G markers found")
 
+    elif kind == "REM":
+        first = None
+        for i in range(min(n, 15)):
+            tx_ = doc.text(i)
+            if tx_ and (head_lines_match(tx_, _REM_HEAD_RX, 12, _HEAD_SQ[id(_REM_HEAD_RX)]) or rem_body_start(tx_)):
+                first = i + 1
+                break
+        if first:
+            res["remuneration_report_pdf_page_found"] = first
+            res["remuneration_report_located_by"] = "scan"
+            res["checks_made"].append("remuneration report heading found at pdf page %d" % first)
+        else:
+            V.s("no remuneration report / compensation heading found in the first %d pages" % min(n, 15))
+
     # minimum plausible length for the kind
-    floors = {"AR": (20, 40, "short AR"), "CGS": (4, 6, "short CGS"), "NOM": (2, 4, "short notice")}.get(kind)
+    floors = {"AR": (20, 40, "short AR"), "CGS": (4, 6, "short CGS"), "NOM": (2, 4, "short notice"),
+              "REM": (2, 4, "short remuneration report")}.get(kind)
     if floors:
         hard, soft, label = floors
         if n < hard:
@@ -2317,7 +2352,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
             V.warn("%s (%d pages; typical %d or more)" % (label, n, soft))
 
     # ---- period ----
-    ident_flat = flat("\n".join(p12 if kind == "AR" else p8))
+    ident_flat = flat("\n".join(p12 if kind in ("AR", "REM") else p8))
     per = find_periods(ident_flat, nom=(kind == "NOM"), max_year=year + 1)
     pdate, praw, pmode = choose_period(per)
     if per["half_seen"] and g != "HALF_YEAR":
@@ -2415,12 +2450,12 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                 V.s("no period-end date found in first 8 pages")
 
     # ---- AR specifics ----
-    if kind == "AR" or g == "AR":
+    if kind == "AR" or (g == "AR" and kind != "REM"):
         rem_p = cg_p = None
         if ctn:
             res["contents_page_pdf"] = ctn["page"] + 1
             style = dominant_style(ctn["entries"])
-            e = pick_entry(ctn["entries"], SECTION_RX["remuneration_report"], style)
+            e = pick_entry(ctn["entries"], REM_CONTENTS_RX, style)
             if e:
                 rem_p = res["remuneration_report_page_printed"] = e[1]
             e = pick_entry(ctn["entries"], SECTION_RX["corporate_governance"], style)
@@ -2482,6 +2517,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
             dir_found = None
             scanned_all = True
             did_scan = False
+            rem_sep = None
             if (need_rem or need_cg or need_body) and n > 1:
                 did_scan = True
                 for i in range(1, n):
@@ -2497,6 +2533,8 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                     if need_rem and res["remuneration_report_pdf_page_found"] is None and (
                             head_lines_match(tx, _REM_HEAD_RX, 10, _HEAD_SQ[id(_REM_HEAD_RX)]) or rem_body_start(tx)):
                         res["remuneration_report_pdf_page_found"] = i + 1
+                    if need_rem and rem_sep is None and res["remuneration_report_pdf_page_found"] is None:
+                        rem_sep = rem_separate_in(tx)
                     if dir_found is None and head_lines_match(tx, _DIR_HEAD_RX, 10, _HEAD_SQ[id(_DIR_HEAD_RX)]):
                         dir_found = i + 1
                     if need_cg and i >= 3 and res["corporate_governance_pdf_page_found"] is None and head_lines_match(tx, _CG_HEAD_RX, 10, _HEAD_SQ[id(_CG_HEAD_RX)]):
@@ -2511,8 +2549,11 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                     res["checks_made"].append("section-start scan for Remuneration/Directors' Report and Corporate Governance headings")
                 if res["remuneration_report_pdf_page_found"] or dir_found:
                     body_evidence = True
+                res["remuneration_scan_complete"] = scanned_all
                 if need_rem and res["remuneration_report_pdf_page_found"] is None:
-                    V.warn("Remuneration Report heading not located by %s" % ("full scan" if scanned_all else "partial scan"))
+                    res["rem_separate_evidence"] = rem_sep
+                    V.warn("Remuneration Report heading not located by %s" % ("full scan" if scanned_all else "partial scan")
+                           + ("; the report says it is published separately: " + rem_sep if rem_sep else ""))
             if res["corporate_governance_pdf_page_found"] and sep_hit is None:
                 cgp = res["corporate_governance_pdf_page_found"] - 1
                 for j in (cgp, cgp + 1):
@@ -2536,6 +2577,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                     cg_p, ("; heading found at pdf page %d (implied offset %d)" % (cf, cf - cg_p)) if cf else ""))
         else:
             res["checks_skipped"].append("section-body checks (Remuneration Report / Corporate Governance heading verification, section-start scan) (--fast)")
+        res["remuneration_report_located_by"] = ("contents" if rem_p is not None else ("scan" if res["remuneration_report_pdf_page_found"] else None))
         res["remuneration_report_printed_unverified"] = None if rem_p is None else (not rem_ok)
         res["corporate_governance_printed_unverified"] = None if cg_p is None else (not cg_ok)
         if sep_hit:
