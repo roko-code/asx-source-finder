@@ -46,9 +46,18 @@ jobs:
       - name: Smoke test (checker and company list are inside the app, no internet needed)
         run: |
           mkdir -p smoke
+          set +e
           dist/ASX_Source_Finder.app/Contents/MacOS/ASX_Source_Finder --cli --check-only --code GYG --year 2026 --dir smoke
-          test -f smoke/GYG_source_report.txt
-          grep -q "GUZMAN Y GOMEZ" smoke/GYG_source_report.txt
+          RC=$?
+          set -e
+          echo "SMOKE: program exit code = $RC"
+          echo "SMOKE: files under smoke:"
+          find smoke -type f
+          REPORT=$(find smoke -name 'GYG_source_report.txt' | head -n 1)
+          echo "SMOKE: report = $REPORT"
+          test -n "$REPORT"
+          grep -q "GUZMAN Y GOMEZ" "$REPORT"
+          test "$RC" -eq 0
 
       - name: Create DMG and zip
         run: |
@@ -108,9 +117,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path smoke | Out-Null
-          Start-Process -FilePath ".\dist\ASX_Source_Finder.exe" -ArgumentList "--cli","--check-only","--code","GYG","--year","2026","--dir","smoke" -Wait -NoNewWindow
-          if (-not (Test-Path smoke\GYG_source_report.txt)) { throw "no report written" }
-          if (-not (Select-String -Path smoke\GYG_source_report.txt -Pattern "GUZMAN Y GOMEZ" -Quiet)) { throw "checker or company list not bundled" }
+          $p = Start-Process -FilePath ".\dist\ASX_Source_Finder.exe" -ArgumentList "--cli","--check-only","--code","GYG","--year","2026","--dir","smoke" -Wait -NoNewWindow -PassThru
+          Write-Host "SMOKE: program exit code = $($p.ExitCode)"
+          Write-Host "SMOKE: files under smoke:"
+          Get-ChildItem -Recurse -File smoke | ForEach-Object { Write-Host $_.FullName }
+          $r = Get-ChildItem -Recurse -File smoke -Filter GYG_source_report.txt | Select-Object -First 1
+          if (-not $r) { throw "no report written" }
+          Write-Host "SMOKE: report = $($r.FullName)"
+          if (-not (Select-String -Path $r.FullName -Pattern "GUZMAN Y GOMEZ" -Quiet)) { throw "checker or company list not bundled" }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
