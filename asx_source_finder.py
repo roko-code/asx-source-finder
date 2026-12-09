@@ -99,7 +99,8 @@ CGS_KEYWORDS = [
     "CGC 4G",
 ]
 
-NOM_PATTERN = r'\bnotice\b.*\b(meeting|agm|egm|gm)\b'
+# 'Notice of meetings' (plural) and 'Notice of AGM109' (page count glued on by the ASX page) must both match
+NOM_PATTERN = r'\bnotices?\b.*\b(meetings?|agms?|egms?|gms?)(?![A-Za-z])'
 
 # Case-Based AR Selection — matches the logic in src/fetch_annual_reports.py
 # Cases are tried in order; the first match wins. Each case defines:
@@ -121,7 +122,7 @@ AR_SELECTION_CASES = [
         "name": "audited_financial",
         "pattern": r"Audited Financial Statements|Consolidated Annual Financial Statements|Financial Statements\b",
         "exclude": ["Letter"],
-        "min_pages": 5,
+        "min_pages": 20,   # was 5: a 5-page interim certificate passed as audited statements
         "min_size_bytes": 100_000,
     },
     {
@@ -156,7 +157,7 @@ AR_SELECTION_CASES = [
         "name": "annual_information_form",
         "pattern": r"Annual Information Form",
         "exclude": ["Concise", "Notice", "Proxy", "Presentation", "Explanatory"],
-        "min_pages": 5,
+        "min_pages": 20,   # was 5: a real AIF runs to dozens of pages; a 5-page filing certificate is not one
         "min_size_bytes": 100_000,
     },
     {
@@ -188,6 +189,35 @@ AR_SELECTION_CASES = [
         "min_size_bytes": 100_000,
     },
 ]
+
+# Words that mean "this headline is not the annual report", whatever case it otherwise matches: interim and
+# quarterly filings, certificates, ancillary documents and results presentations (v1.2.1)
+COMMON_AR_EXCLUDES = ["Interim", "Half Year", "Half-Year", "Quarter", "Certificate", "Certification", "Form 52-109",
+                      "Ancillary", "Appendix 4D", "Appendix 4C", "Appendix 5B", "Presentation", "Webcast",
+                      "Teleconference", "Conference Call"]
+for _case in AR_SELECTION_CASES:
+    for _word in COMMON_AR_EXCLUDES:
+        if _word not in _case["exclude"]:
+            _case["exclude"].append(_word)
+
+REVIEW_DIR = "_review"   # closest candidates the checker called WRONG are kept here, never under the standard file name
+
+_TAIL_RE = re.compile(r"(\d*)\s*pages?\s*[\d\.]+\s*[KM]?B?\s*$", re.IGNORECASE)
+
+
+def clean_headline(raw: str) -> str:
+    """Headline without the 'NNN pages3.4MB' tail the ASX page appends. The page count arrives glued to the last
+    word ('Notice of AGM109pages1.2MB'), so it is removed too; a year at the end of the headline is kept
+    ('Annual Report 2026109pages...' -> 'Annual Report 2026')."""
+    raw = raw or ""
+    m = _TAIL_RE.search(raw)
+    if not m:
+        return raw.strip()
+    head, digits = raw[:m.start(1)], m.group(1)
+    if len(digits) >= 4 and digits[:2] in ("19", "20"):
+        head += digits[:4]
+    return head.strip()
+
 
 # ---------------------------------------------------------------------------
 # ASX Client
@@ -233,7 +263,7 @@ class ASXClient:
                         unit = size_match.group(2).upper()
                         reported_size = int(num * (1000 if unit == "K" else 1_000_000))
                     # Clean up headline (remove size info like "pages6.7MB")
-                    headline = re.sub(r"\s*pages?[\d\.]+[KM]?B?$", "", raw_text, flags=re.IGNORECASE).strip()
+                    headline = clean_headline(raw_text)
                     
                     # Build full URL
                     if href.startswith("/"):
@@ -462,7 +492,7 @@ except Exception as _e:            # the checker is optional: the finder still d
     CS_ERROR = str(_e)
 
 APP_NAME = "ASX Source Finder"
-APP_VERSION = "1.2 (7 Dec 2026)"
+APP_VERSION = "1.2.1 (10 Dec 2026)"
 RANK = {None: 0, "confirmed": 0, "suspect": 1, "wrong": 2}
 
 
@@ -622,20 +652,30 @@ class SourceFinder:
 
     def _finalize(self, rep, spec, item, ctx, note=""):
         name = spec["name_fn"](item["lyear"], item["case"])
-        path = self.download_dir / name
+        r = item.get("result")
+        v = (r or {}).get("verdict")
+        # A candidate the checker calls WRONG is not "the closest document", it is the wrong document. It is kept
+        # for inspection in _review\ and is never written under the standard name, so nothing downstream (or a
+        # later run with "keep files already in the folder") can mistake it for the real one.
+        review = (v == "wrong")
+        path = (self.download_dir / REVIEW_DIR / name) if review else (self.download_dir / name)
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(item["data"])
         except Exception as e:
             self._log(f"{rep['code']}: could not save {name}: {e}", "error")
             return self._doc(rep, spec["kind"], spec["target_year"], "failed", note=f"could not save {name}: {e}")
-        r = item.get("result")
-        v = (r or {}).get("verdict")
         fb = item["fallback"]
-        d = self._doc(rep, spec["kind"], item["lyear"], "saved", file=name, headline=item["cand"]["headline"], url=item["cand"]["url"],
+        d = self._doc(rep, spec["kind"], item["lyear"], "review" if review else "saved",
+                      file=(REVIEW_DIR + os.sep + name) if review else name, headline=item["cand"]["headline"], url=item["cand"]["url"],
                       case=item["case"], fallback=fb, pages=item["pages"], size=item["size"], verdict=v,
                       reasons=list((r or {}).get("reasons") or []), warnings=list((r or {}).get("warnings") or []),
                       info=list((r or {}).get("info") or []), extras=self._extras(r), note=note,
                       tried=item.get("tried", 0))
+        if review:
+            self._log(f"{rep['code']} {spec['kind']} {item['lyear']}: no right document found; the closest candidate was WRONG "
+                      f"and is kept in {REVIEW_DIR}{os.sep} as {name} ({item['pages']} pages, {item['size'] // 1024} KB)", "warning")
+            return d
         rep["_names"].add(name)
         lvl = "success" if v in (None, "confirmed") and not fb else "warning"
         self._log(f"{rep['code']} {spec['kind']} {item['lyear']}: saved {name} "
@@ -658,7 +698,7 @@ class SourceFinder:
         d = self._doc(rep, spec["kind"], spec["target_year"], "existing", file=name, pages=pages,
                       size=path.stat().st_size, verdict=v, reasons=list((r or {}).get("reasons") or []),
                       warnings=list((r or {}).get("warnings") or []), info=list((r or {}).get("info") or []),
-                      extras=self._extras(r), note="file was already in the folder (not downloaded again)")
+                      extras=self._extras(r), note="file was already in the folder, so ASX was NOT searched for this document; it was only checked")
         rep["_names"].add(name)
         self._log(f"{rep['code']} {spec['kind']} {spec['target_year']}: {name} already exists"
                   + (f" - checked: {v.upper()}" if v else ""), "warning" if v not in (None, "confirmed") else "info")
@@ -719,8 +759,15 @@ class SourceFinder:
                 best = item
         if best is not None:
             note = ""
-            if RANK[best["v"]] > 0 or best["fallback"]:
-                note = f"no candidate was confirmed (tried {tries}); this is the closest"
+            if best["v"] == "wrong":
+                note = (f"none of the {tries} candidate(s) tried was the right document (the closest one is WRONG). It is kept in "
+                        f"{REVIEW_DIR}{os.sep} for inspection and is NOT saved as the {kind} {tgt} file")
+            elif RANK[best["v"]] > 0:
+                note = (f"the checker could not confirm any of the {tries} candidate(s) tried; this closest one is SUSPECT. "
+                        f"Open it and check before using it")
+            elif best["fallback"]:
+                note = (f"no annual-report-type headline gave a usable file; this is a fallback document "
+                        f"({best['case']}), not an annual report")
             return self._finalize(rep, spec, best, ctx, note)
         if other is not None:
             r = self._check_bytes(other["data"], spec["name_fn"](other["lyear"], other["case"]), spec["ck_kind"],
@@ -844,6 +891,13 @@ class SourceFinder:
                 continue
 
             Path(self.download_dir).mkdir(parents=True, exist_ok=True)
+            rep["preexisting"] = sorted(p.name for p in Path(self.download_dir).glob(f"{code}_*.pdf")) if not self.offline else []
+            if rep["preexisting"]:
+                self._log(f"{code}: the folder already holds {len(rep['preexisting'])} file(s) for this code: "
+                          + ", ".join(rep["preexisting"][:8]) + (" ..." if len(rep["preexisting"]) > 8 else "")
+                          + (". A file with its standard name (for example " + f"{code}_{end_y}_AR.pdf" + ") is only checked, ASX is not searched for it. "
+                             "Delete the old files first, or untick 'Keep files already in the folder', to search afresh."
+                             if self.opts.skip_existing else ". 'Keep files already in the folder' is off, so they will be replaced."), "warning")
 
             if self.opts.ar:
                 for y in range(start_y, end_y + 1):
@@ -1035,7 +1089,9 @@ def build_json(rep, eng) -> dict:
         key = f"{d['kind']} {d['year']}"
         tr = rep["trials"].get(key) or []
         docs.append({
-            "kind": d["kind"], "year": d["year"], "status": d["status"], "file": d.get("file") or "",
+            "kind": d["kind"], "year": d["year"], "status": d["status"],
+            "file": "" if d["status"] == "review" else (d.get("file") or ""),
+            "review_file": d.get("file") if d["status"] == "review" else "",
             "verdict": d.get("verdict"), "fallback": bool(d.get("fallback")), "headline": d.get("headline") or "",
             "url": d.get("url") or "", "pages": d.get("pages"), "size_bytes": d.get("size"),
             "reasons": d.get("reasons") or [], "warnings": d.get("warnings") or [], "note": d.get("note") or "",
@@ -1043,7 +1099,7 @@ def build_json(rep, eng) -> dict:
             "candidates_tried": [{k: t.get(k) for k in ("headline", "url", "size", "case", "outcome", "verdict", "year", "pages")} for t in tr],
         })
         issue = None
-        if d["status"] in ("missing", "failed"):
+        if d["status"] in ("missing", "failed", "review"):
             issue = "remuneration_report_missing" if d["kind"] == "REM" else "missing"
         elif d.get("verdict") == "wrong":
             issue = "wrong"
@@ -1073,11 +1129,12 @@ def build_json(rep, eng) -> dict:
                     "doc_profile": (row or {}).get("doc_profile_suggested") or ""},
         "run": {"first_year": rep["start"], "meeting_year": rep["end"], "types": rep["types"], "folder": str(eng.download_dir),
                 "check_only": bool(rep.get("offline")), "checking": bool(eng.opts.check and CS), "valid_code": rep["valid_code"]},
-        "summary": {"found": len(found), "missing": sum(1 for d in rep["docs"] if d["status"] in ("missing", "failed")),
+        "summary": {"found": len(found), "missing": sum(1 for d in rep["docs"] if d["status"] in ("missing", "failed", "review")),
                     **cnt, "concerns": {k.lower(): v for k, v in sev.items()}},
         "documents": docs,
         "needs_follow_up": follow,
         "concerns": [{"severity": a, "text": b} for a, b in rep["concerns"]],
+        "files_already_in_folder_at_start": list(rep.get("preexisting") or []),
     }
 
 
@@ -1108,6 +1165,11 @@ def assess(rep):
             C.append(("LOW", f"{code} is a group with several ABNs (stapled or renamed entities): {', '.join(fmt_abn(a) for a in [ctx.get('abn')] + list(ctx['alts']) if a)}."))
     for w in ctx.get("warnings") or []:
         C.append(("LOW", f"Registry: {w}"))
+    pre = rep.get("preexisting") or []
+    if pre and not rep.get("offline"):
+        C.append(("MED", f"The folder already held {len(pre)} file(s) for {code} when this run started ({', '.join(pre[:6])}{' ...' if len(pre) > 6 else ''}). "
+                         "Documents shown as EXISTS were checked, not searched for again; a bad old file is therefore re-reported rather than replaced. "
+                         "Delete the old files (or untick 'Keep files already in the folder') for a fresh search."))
 
     for d in rep["docs"]:
         k, y = d["kind"], d["year"]
@@ -1133,6 +1195,14 @@ def assess(rep):
             continue
         if d["status"] == "failed":
             C.append(("HIGH", f"{label}: {d['note']}"))
+            continue
+        if d["status"] == "review":
+            sev = "HIGH" if ((k in ("AR", "REM") and y == end) or k == "NOM") else "MED"
+            C.append((sev, f"MISSING {label}. No candidate was the right document; the closest was WRONG ("
+                           + "; ".join(d["reasons"][:2]) + f") and is kept in {d['file']} only for inspection."))
+            tr = rep["trials"].get(f"{k} {y}") or []
+            if tr:
+                C.append(("LOW", f"{label}: {len(tr)} candidate(s) were tried and none was usable (see the candidate list below)."))
             continue
         v = d.get("verdict")
         who = d["file"] or label
@@ -1203,7 +1273,7 @@ def render_report(rep, eng) -> str:
              + (f"   registry: {os.path.basename(ctx['registry_file'])}" if ctx.get("registry_file") else ""))
     docs = [d for d in rep["docs"]]
     found = [d for d in docs if d["status"] in ("saved", "existing")]
-    missing = [d for d in docs if d["status"] in ("missing", "failed")]
+    missing = [d for d in docs if d["status"] in ("missing", "failed", "review")]
     cnt = {"confirmed": 0, "suspect": 0, "wrong": 0}
     for d in found:
         if d.get("verdict") in cnt:
@@ -1222,10 +1292,15 @@ def render_report(rep, eng) -> str:
     if not docs:
         L.append("  (none requested or searched)")
     for d in docs:
-        tag = {"saved": "FOUND", "existing": "EXISTS", "missing": "MISSING", "failed": "FAILED"}[d["status"]]
+        tag = {"saved": "FOUND", "existing": "IN FOLDER", "missing": "MISSING", "failed": "FAILED", "review": "NOT FOUND"}[d["status"]]
         v = (d.get("verdict") or "not checked").upper()
         if d["status"] in ("missing", "failed"):
             L.append(f"  {d['kind']:<4} {d['year']}  {tag}")
+        elif d["status"] == "review":
+            L.append(f"  {d['kind']:<4} {d['year']}  {tag}  closest candidate was WRONG, kept for inspection only: {d['file']}"
+                     + (f"  ({d['pages']} pp)" if d.get("pages") else ""))
+            if d.get("headline"):
+                L.append(f"            headline: {d['headline'][:100]}")
         else:
             pg = f"{d['pages']} pp, " if d.get("pages") else ""
             sz = f"{d['size'] / 1e6:.1f} MB" if d.get("size") else ""
@@ -1269,8 +1344,9 @@ def render_report(rep, eng) -> str:
                 L.append(f"    {i}. \"{t['headline'][:80]}\"{case} {t['size'] / 1e6:.1f} MB -> {t['outcome']}")
     L.append("")
     L.append("Notes: CONFIRMED means the file's own text matched the company (name or ABN), the period and the document type. "
-             "It does not prove every page is present. SUSPECT/WRONG files are still saved so you can open them; "
-             "the original program would not have told you.")
+             "It does not prove every page is present. SUSPECT files are saved and flagged so you can open them; "
+             "a WRONG closest candidate is kept only in the _review folder, never under the standard file name. "
+             "IN FOLDER means the file was already there, so ASX was not searched for it.")
     L.append(f"{APP_NAME} {APP_VERSION}. For personal use; ASX terms apply to automated retrieval.")
     return "\n".join(L) + "\n"
 
@@ -1281,7 +1357,7 @@ def render_report(rep, eng) -> str:
 class SourceFinderApp:
     def __init__(self, root):
         self.root = root
-        root.title(f"{APP_NAME}  -  find, download and check FY pack documents")
+        root.title(f"{APP_NAME} v{APP_VERSION}  -  find, download and check FY pack documents")
         root.geometry("980x780")
         root.minsize(860, 640)
         APP_DATA_DIR.mkdir(parents=True, exist_ok=True)

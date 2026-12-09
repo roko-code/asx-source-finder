@@ -25,7 +25,7 @@ def run(code, anns, pdfs, opts=None, start=2026, end=2026, valid=True):
 gyg_ar,gyg_cgs,gyg_nom=rd("GYG","AR"),rd("GYG","CGS"),rd("GYG","NOM")
 anns={("GYG",2026):[ann("Annual Report 2026","http://t/ar",20_000_000),ann("Corporate Governance Statement","http://t/cgs"),ann("Notice of Annual General Meeting","http://t/nom")]}
 eng,rep,d,lg=run("GYG",anns,{"http://t/ar":gyg_ar,"http://t/cgs":gyg_cgs,"http://t/nom":gyg_nom})
-v={x["kind"]:x["verdict"] for x in rep["docs"]}
+v={x["kind"]:x["verdict"] for x in rep["docs"] if x["kind"] in ("AR","CGS","NOM")}   # VI is not identity-checked
 check("1 all three confirmed", v=={"AR":"confirmed","CGS":"confirmed","NOM":"confirmed"}, v)
 check("1 files + report exist", all((d/f).exists() for f in ("GYG_2026_AR.pdf","GYG_2026_CGS.pdf","GYG_2026_NOM.pdf","GYG_source_report.txt")))
 check("1 no HIGH concerns", not [c for c in rep["concerns"] if c[0]=="HIGH"], rep["concerns"][:4])
@@ -43,11 +43,11 @@ check("2 saved file is GYG's", (d/"GYG_2026_AR.pdf").read_bytes()==gyg_ar)
 # 3) only a wrong document available: saved but flagged HIGH
 eng,rep,d,lg=run("GYG",{("GYG",2026):[ann("Annual Report 2026","http://t/lyl",30_000_000)]},{"http://t/lyl":lyl_ar},F.Options(cgs=False,nom=False))
 ar=[x for x in rep["docs"] if x["kind"]=="AR"][0]
-check("3 only-wrong: saved, verdict not confirmed, HIGH/MED concern", ar["verdict"] in ("wrong","suspect") and any(c[0] in("HIGH","MED") for c in rep["concerns"]), (ar["verdict"],rep["concerns"][:2]))
+check("3 only-wrong: NOT saved as the AR (kept in _review), flagged HIGH", ar["verdict"]=="wrong" and ar["status"]=="review" and not (d/"GYG_2026_AR.pdf").exists() and (d/"_review"/"GYG_2026_AR.pdf").exists() and any(c[0]=="HIGH" for c in rep["concerns"]), (ar["status"],rep["concerns"][:2]))
 
 # 4) missing docs + invalid code
 eng,rep,d,lg=run("GYG",{("GYG",2026):[]},{})
-check("4 missing: 3 MISSING docs, HIGH concerns for AR and NOM", sum(1 for x in rep["docs"] if x["status"]=="missing")==3 and sum(1 for c in rep["concerns"] if c[0]=="HIGH")>=2, [c[1][:40] for c in rep["concerns"][:4]])
+check("4 missing: 3 MISSING docs, HIGH concerns for AR and NOM", sum(1 for x in rep["docs"] if x["status"]=="missing" and x["kind"]!="VI")==3 and sum(1 for c in rep["concerns"] if c[0]=="HIGH")>=2, [c[1][:40] for c in rep["concerns"][:4]])
 eng,rep,d,lg=run("ZZZ9",{}, {}, valid=False)
 check("4 invalid code", rep["valid_code"] is False and rep["concerns"][0][0]=="HIGH" and (d/"ZZZ9_source_report.txt").exists())
 

@@ -18,7 +18,7 @@ Each must be built on its own system. To update the company list without rebuild
 
 ## What the options do
 * Meeting year + earlier annual reports (default 4 earlier, so 5 annual reports in all: the meeting year and the 4 before it): AR is searched year by year. The governance statement and the notice of meeting are fetched for the meeting year only (the notice search also looks in the previous calendar year, only to find an early-year meeting; a notice for another year is saved under its own year and flagged).
-* Check each file: on = download candidates are tried in order (up to 3 for AR/CGS, 5 for notices) until one is CONFIRMED; if none is, the closest is saved and flagged.
+* Check each file: on = download candidates are tried in order (up to 3 for AR/CGS, 5 for notices) until one is CONFIRMED. If none is, a SUSPECT closest candidate is saved and flagged; a WRONG one is kept only in `_review\` (never under the standard file name) and the document is reported as not found. If the folder already holds files for the code, the log and report say so: a file with its standard name is checked, not searched for again.
 * Annual-report headline matches are saved as `<CODE>_<year>_AR.pdf`; fallback matches (Appendix 4E, full year results...) as `<CODE>_<year>_AR_<case>.pdf`.
 * A notice for a different meeting year is saved under its own year, never as the target year.
 * ASA VI/AGM reports are ON by default: up to 5 years before the meeting year (never the meeting year itself), saved in a `vi_reports` subfolder; not checked. The old split-remuneration download for BHP, RIO, TCL, NAB, WBC, ANZ, WES, CSL and CSC has been removed.
