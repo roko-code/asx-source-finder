@@ -192,5 +192,59 @@ check("7 standard-name file: not searched, wording says so", ex["status"] == "ex
 txt = F.render_report(rep, eng)
 check("7 report tag reads IN FOLDER", "IN FOLDER" in txt)
 
+# ---------------------------------------------------------------- 8) interim labels and the checker's 'years ended'
+interim = ["Q2 2024 Financial Statements", "Q1 2025 Financial Statements", "H1 FY26 Financial Statements",
+           "Financial Statements for the six months ended 30 June 2025", "3 months ended March 31, 2025 Financial Statements"]
+bad = [h for h in interim if F.select_report_case(h) is not None]
+check("8 quarter / half / six-month statements are not annual-report candidates", not bad, bad)
+check("8 'Consolidated Financial Statements - December 31, 2024/2023' still matches",
+      (F.select_report_case("Consolidated Financial Statements - December 31, 2024/2023") or {}).get("name") == "audited_financial")
+if F.CS is not None:
+    # Canadian-style statements: 'Years Ended December 31, 2024' (plural) is the period; an auditor's reference to the
+    # prior-year audit ('for the year ended December 31, 2023') must not win
+    txt = ("CONSOLIDATED FINANCIAL STATEMENTS December 31, 2024 and 2023 "
+           "Key audit matter: was of most significance in our audit of the consolidated financial statements for the year ended December 31, 2023. "
+           "Consolidated Statements of Income (Loss) Years Ended December 31, 2024 and 2023 "
+           "Consolidated Statements of Cash Flows Years Ended December 31, 2024 and 2023")
+    pd, raw, how = F.CS.choose_period(F.CS.find_periods(F.CS.flat(txt)))
+    check("8 checker: plural 'Years Ended' gives the latest year as the period", pd is not None and pd.year == 2024, (str(pd), raw))
+    check("8 checker: that period is right for the following meeting year", F.CS.eval_period(pd, 2025, None)[0] is True)
+    # and the singular form still works
+    pd2, _, _ = F.CS.choose_period(F.CS.find_periods(F.CS.flat("Annual Report for the year ended 30 June 2026")))
+    check("8 checker: singular 'year ended' unchanged", pd2 is not None and pd2.year == 2026 and pd2.month == 6, str(pd2))
+
+# ---------------------------------------------------------------- 9) notice lodged without the word "notice" (Auckland Airport)
+anns = {("AIA", 2026): [ann("AIA - Auckland Airport 2026 Annual Meeting", "http://t/agm", 2_523_000),
+                        ann("AIA - Results of 2026 Annual Meeting", "http://t/res", 90_000),
+                        ann("AIA - Chair and CEO addresses to 2026 Annual Meeting", "http://t/addr", 300_000),
+                        ann("AIA - FY26 Annual Results", "http://t/ar", 29_000_000)]}
+opts = F.Options(vi=False, cgs=False, ar=False, rem=False)
+eng, rep, d, lg = run("AIA", anns, {"http://t/agm": pdf(12, 150, "m"), "http://t/res": pdf(2, 100, "r"), "http://t/addr": pdf(3, 100, "d")},
+                      {"http://t/agm": "confirmed"}, opts)
+nm = [x for x in rep["docs"] if x["kind"] == "NOM"][0]
+check("9 'Annual Meeting' headline is tried, and the results / address announcements are not",
+      nm["status"] == "saved" and eng.client.fetched == ["http://t/agm"], (nm["status"], eng.client.fetched))
+# a headline that says 'notice' always goes first
+anns = {("AIA", 2026): [ann("2026 Annual Meeting", "http://t/a", 3_000_000), ann("Notice of Annual General Meeting", "http://t/n", 500_000)]}
+eng, rep, d, lg = run("AIA", anns, {"http://t/a": pdf(12, 150, "a"), "http://t/n": pdf(12, 150, "n")}, {}, opts)
+check("9 a headline with 'notice' is tried before one without", eng.client.fetched[0] == "http://t/n", eng.client.fetched)
+bad = [h for h in ("Results of Annual General Meeting", "Chair's address to the AGM", "AGM presentation", "Annual Meeting webcast",
+                   "Proxy voting results - AGM", "Trading update ahead of AGM") if re.search(F.NOM_LOOSE_PATTERN, h, re.I) and not re.search(F.NOM_LOOSE_EXCLUDE, h, re.I)]
+check("9 meeting outcomes, speeches, webcasts and presentations are excluded", not bad, bad)
+
+# ---------------------------------------------------------------- 10) ancillary documents are not a remuneration report
+check("10 'Management Information Circular - Ancillary Documents' is not a REM candidate", not F.is_rem_report("2026 Management Information Circular - Ancillary Documents"))
+check("10 a real remuneration report headline still is", F.is_rem_report("FY26 Remuneration Report"))
+
+# ---------------------------------------------------------------- 11) checker: forward dates and company names
+if F.CS is not None:
+    txt = ("Annual results for the 12 months to 30 June 2026. Capital plan for the period to 30 June 2032. "
+           "Result for the year ended 30 June 2026 was strong. For the year ended 30 June 2026 revenue rose.")
+    pd, raw, how = F.CS.choose_period(F.CS.find_periods(F.CS.flat(txt), max_year=2027))
+    check("11 checker: a forward date ('period to 30 June 2032') is not the period end", pd is not None and pd.year == 2026, (str(pd), raw))
+    v = F.CS.name_variants("AUCKLAND INTERNATIONAL AIRPORT LIMITED")
+    check("11 checker: 'Auckland Airport' is accepted for 'Auckland International Airport Limited'", "AUCKLAND AIRPORT" in v, v)
+    check("11 checker: a bare 'X International' is not reduced to one word", F.CS.name_variants("Foo International Limited") == ["Foo International Limited", "Foo International"])
+
 print("\nALL FIX TESTS PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

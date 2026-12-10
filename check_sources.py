@@ -327,6 +327,11 @@ def name_variants(company_name):
     c3 = _GROUP_SUFFIX.sub("", core).strip()
     if c3 and c3 not in variants and len(c3) >= 4:
         variants.append(c3)
+    # "Auckland International Airport Limited" calls itself "Auckland Airport": also accept the name without "International"
+    # (only when two or more words remain, so a bare "International" or "X International" is never reduced to one word)
+    c4 = flat(re.sub(r"\binternational\b", " ", core, flags=re.I))
+    if c4 and c4 != core and len(c4.split()) >= 2 and len(c4) >= 4 and c4 not in variants:
+        variants.append(c4)
     return [v for v in variants if len(v) >= 4]
 
 
@@ -1124,7 +1129,7 @@ def abn_apply(V, res, recs, invalid, ctx, cover_lines, code, company_name):
 # period handling
 # ---------------------------------------------------------------------------
 
-_CTX_ENDED = rx(r"(?:year|period|fy)\s*(?:ended|ending|end|to)\s*(?:on\s+)?(?:the\s+)?[:\-]?\s*(?:[a-z]+day,?\s+)?$")
+_CTX_ENDED = rx(r"(?:years?|period|fy)\s*(?:ended|ending|end|to)\s*(?:on\s+)?(?:the\s+)?[:\-]?\s*(?:[a-z]+day,?\s+)?$")
 _CTX_ENDED_WORD = rx(r"(ended|ending|end|to)\s*(?:on\s+)?(?:the\s+)?[:\-]?\s*(?:[a-z]+day,?\s+)?$")
 _CTX_HALF = rx(r"(half|six\s+months|interim|quarter|three\s+months|nine\s+months)")
 _MONTH_YEAR_CTX = rx(r"(?:year|period)\s+ended\s+(?:on\s+)?(?:the\s+)?(?:end\s+of\s+)?(" + MONTH_RE + r")\.?,?\s+((?:19|20)\d\d)\b")
@@ -1169,9 +1174,11 @@ def find_periods(text, nom=False, max_year=None):
             if is_half:
                 half_seen = True
                 continue
+            if max_year and dt.year > max_year:
+                continue          # forward date ('capex plan to 30 June 2032'), not a period end of this report
             tier1.append((dt, d["raw"], kind))
         elif not nom:
-            if dt.day == last_day_of_month(dt) and 2000 <= dt.year <= 2100:
+            if dt.day == last_day_of_month(dt) and 2000 <= dt.year <= 2100 and not (max_year and dt.year > max_year):
                 tier2.append((dt, d["raw"]))
     for m in _MONTH_YEAR_CTX.finditer(text):
         before = text[max(0, m.start() - 30):m.start()].lower()
@@ -1184,7 +1191,7 @@ def find_periods(text, nom=False, max_year=None):
             dt = _dt.date(y, mo, last_day_of_month(_dt.date(y, mo, 1)))
         except Exception:  # noqa: BLE001
             continue
-        if nom and ((max_year and dt.year > max_year) or _NOM_FWD_CTX.search(text[max(0, m.start() - 60):m.start()])):
+        if (max_year and dt.year > max_year) or (nom and _NOM_FWD_CTX.search(text[max(0, m.start() - 60):m.start()])):
             continue
         tier1.append((dt, flat(m.group(0)), "ended"))
     hints = set()

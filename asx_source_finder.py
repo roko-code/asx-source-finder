@@ -102,6 +102,13 @@ CGS_KEYWORDS = [
 # 'Notice of meetings' (plural) and 'Notice of AGM109' (page count glued on by the ASX page) must both match
 NOM_PATTERN = r'\bnotices?\b.*\b(meetings?|agms?|egms?|gms?)(?![A-Za-z])'
 
+# Some companies lodge the notice under a title with no "notice" in it (Auckland Airport: "2026 Annual Meeting"; the
+# notice and proxy form are attachments). These are tried only AFTER every headline that says "notice", and only if they
+# do not look like a meeting outcome, speech, webcast or presentation. The checker still has to confirm the file.
+NOM_LOOSE_PATTERN = r"\b(?:annual|general|special|extraordinary)\s+(?:general\s+)?meetings?\b|\b(?:agm|egm)s?\b"
+NOM_LOOSE_EXCLUDE = (r"result|outcome|poll|voting|proxies|chair|address|speech|presentation|webcast|web\s*cast|minutes|"
+                     r"transcript|script|questions|update|trading|guidance|\bcall\b|conference")
+
 # Case-Based AR Selection — matches the logic in src/fetch_annual_reports.py
 # Cases are tried in order; the first match wins. Each case defines:
 #   - pattern: regex to match the report headline (case-insensitive)
@@ -199,6 +206,9 @@ for _case in AR_SELECTION_CASES:
     for _word in COMMON_AR_EXCLUDES:
         if _word not in _case["exclude"]:
             _case["exclude"].append(_word)
+
+# "Q2 2024 Financial Statements", "H1 Results", "six months ended ..." are interim documents, never the annual report
+INTERIM_RE = re.compile(r"\b(?:Q[1-4]|[1-4]Q|H[12]|[12]H)\b|\b(?:3|6|9|three|six|nine)[\s-]*months?\b", re.IGNORECASE)
 
 REVIEW_DIR = "_review"   # closest candidates the checker called WRONG are kept here, never under the standard file name
 
@@ -377,6 +387,8 @@ def verify_pdf(pdf_bytes: bytes, min_pages: int = 10, min_size_bytes: int = 1_00
 def select_report_case(headline: str) -> dict | None:
     """Match a headline against AR selection cases. Returns the matched case dict or None."""
     headline_lower = headline.lower()
+    if INTERIM_RE.search(headline):
+        return None
     for case in AR_SELECTION_CASES:
         if any(ex.lower() in headline_lower for ex in case["exclude"]):
             continue
@@ -397,6 +409,8 @@ def is_rem_report(headline: str) -> bool:
     """A separate remuneration report: not an annual-report headline and not a notice of meeting."""
     if not re.search(REM_HEADLINE, headline, re.I):
         return False
+    if re.search(r"ancillary|certificat|interim|half[\s-]*year|quarter|presentation|webcast", headline, re.I):
+        return False   # e.g. "2026 Management Information Circular - Ancillary Documents" (5 pages of forms)
     return select_report_case(headline) is None and not re.search(NOM_PATTERN, headline, re.IGNORECASE)
 
 
@@ -492,7 +506,7 @@ except Exception as _e:            # the checker is optional: the finder still d
     CS_ERROR = str(_e)
 
 APP_NAME = "ASX Source Finder"
-APP_VERSION = "1.2.1 (10 Dec 2026)"
+APP_VERSION = "1.2.3 (10 Dec 2026)"
 RANK = {None: 0, "confirmed": 0, "suspect": 1, "wrong": 2}
 
 
@@ -905,7 +919,9 @@ class SourceFinder:
                         break
                     self._status(f"{code} {y}: searching annual report announcements...")
                     cands = []
-                    for ann in self._ann(code, y):
+                    anns_y = self._ann(code, y)
+                    rep.setdefault("ann_counts", {})[y] = len(anns_y)
+                    for ann in anns_y:
                         case = select_report_case(ann.get("headline", ""))
                         if case:
                             c = self._cand(ann, y, case["name"])
@@ -916,7 +932,7 @@ class SourceFinder:
                     doc = self._acquire(rep, ctx, self._spec_ar(code, y), cands)
                     self._rem_followup(rep, ctx, code, y, doc)
                     if doc["status"] == "missing":
-                        self._log(f"{code} AR {y}: no annual report found" + (f" ({len(cands)} candidate headlines)" if cands else " (no matching headlines)"), "warning")
+                        self._log(f"{code} AR {y}: no annual report found" + (f" ({len(cands)} candidate headlines)" if cands else f" (ASX listed {len(anns_y)} announcement(s) for {y}; none had an annual-report type headline)"), "warning")
                     tick()
 
             if self.opts.cgs and not self.should_stop():
@@ -930,12 +946,19 @@ class SourceFinder:
 
             if self.opts.nom and not self.should_stop():
                 self._status(f"{code} {end_y}: searching notices of meeting...")
-                nom = []
+                nom, loose = [], []
                 for sy in (end_y, end_y - 1):
                     hits = [self._cand(a, sy) for a in self._ann(code, sy)
                             if re.search(NOM_PATTERN, a.get("headline", ""), re.IGNORECASE)]
                     hits.sort(key=lambda c: nom_sort_key(c["headline"], c["size"]))
                     nom += hits
+                    lo = [self._cand(a, sy) for a in self._ann(code, sy)
+                          if not re.search(NOM_PATTERN, a.get("headline", ""), re.IGNORECASE)
+                          and re.search(NOM_LOOSE_PATTERN, a.get("headline", ""), re.IGNORECASE)
+                          and not re.search(NOM_LOOSE_EXCLUDE, a.get("headline", ""), re.IGNORECASE)]
+                    lo.sort(key=lambda c: nom_sort_key(c["headline"], c["size"]))
+                    loose += lo
+                nom += loose
                 doc = self._acquire(rep, ctx, self._spec_nom(code, end_y), nom)
                 if doc["status"] == "missing":
                     self._log(f"{code} NOM {end_y}: no notice of meeting found", "warning")
@@ -1179,7 +1202,12 @@ def assess(rep):
             _ev = (_ar.get("extras") or {}).get("rem_separate_evidence")
             rem_ev = (" The annual report says it is published separately: \"" + _ev[:120] + "\".") if _ev else ""
             sev = "HIGH" if ((k in ("AR", "REM") and y == end) or k == "NOM") else "MED"
-            extra = {"AR": "No announcement with an annual-report type headline produced a valid PDF." + (" It may not be published yet." if y == end else ""),
+            _n = (rep.get("ann_counts") or {}).get(y)
+            _none = not (rep["trials"].get(f"{k} {y}") or [])
+            extra = {"AR": ((f"ASX listed {_n} announcement(s) for {y} and none had an annual-report type headline "
+                             "(the report may use different wording, or be filed under another year)." if (_n is not None and _none)
+                             else "No announcement with an annual-report type headline produced a valid PDF.")
+                            + (" It may not be published yet." if y == end else "")),
                      "CGS": "No governance-statement announcement was found; the statement may be inside the annual report (check the AR contents page).",
                      "NOM": "No notice-of-meeting announcement was found for this meeting year (it may not be lodged yet).",
                      "VI": "Nothing found on the ASA company page for the 5 years before the meeting year (not all companies have ASA reports).",
