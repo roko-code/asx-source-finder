@@ -246,5 +246,60 @@ if F.CS is not None:
     check("11 checker: 'Auckland Airport' is accepted for 'Auckland International Airport Limited'", "AUCKLAND AIRPORT" in v, v)
     check("11 checker: a bare 'X International' is not reduced to one word", F.CS.name_variants("Foo International Limited") == ["Foo International Limited", "Foo International"])
 
+# ---------------------------------------------------------------- 12) "FY2026 Financial Report" (Lycopodium) and "1HFY26"
+c = F.select_report_case("FY2026 Financial Report")
+check("12 'FY2026 Financial Report' is a primary annual-report candidate", c is not None and c["name"] == "financial_report" and c["name"] in F.PRIMARY_AR_CASES, c and c["name"])
+check("12 'FY2023 Annual Financial Report' still goes to the annual_report case", (F.select_report_case("FY2023 Annual Financial Report") or {}).get("name") == "annual_report")
+bad = [h for h in ("Half Year Financial Report", "Appendix 4D Half Year Financial Report", "Interim Financial Report", "Concise Financial Report",
+                   "1HFY26 Results Notification & Webinar", "H1FY26 Results", "FY26 1H Results", "Quarterly Financial Report")
+       if F.select_report_case(h) is not None]
+check("12 half-year / interim / concise 'financial report' headlines are not candidates", not bad, bad)
+anns = {("LYL", 2026): [ann("Preliminary Final Report", "http://t/p", 441_000), ann("FY2026 Financial Report", "http://t/fr", 4_500_000),
+                        ann("1HFY26 Results Notification & Webinar", "http://t/h", 100_000)]}
+eng, rep, d, lg = run("LYL", anns, {"http://t/p": pdf(3, 440, "p"), "http://t/fr": pdf(90, 4500, "r"), "http://t/h": pdf(1, 110, "h")}, {"http://t/fr": "confirmed"})
+ar = [x for x in rep["docs"] if x["kind"] == "AR"][0]
+check("12 the financial report is saved as the standard AR file, not a fallback", ar["status"] == "saved" and ar["file"] == "LYL_2026_AR.pdf" and not ar["fallback"], (ar["file"], ar["fallback"]))
+if F.CS is not None:
+    h = F.CS.classify_hit("LYCOPODIUM LIMITED FY2023 FINANCIAL REPORT", 0, len("LYCOPODIUM"), None, "LYL")[0]
+    check("12 checker: 'LYCOPODIUM LIMITED FY2023 ...' is not read as a longer entity name", h == "ok", h)
+    h2 = F.CS.classify_hit("LYCOPODIUM Engineering Services Pty", 0, len("LYCOPODIUM"), None, "LYL")[0]
+    check("12 checker: a genuinely longer name is still caught", h2 == "longer", h2)
+
+# ---------------------------------------------------------------- 13) company name wrapped over two cover lines (CBA)
+if F.CS is not None:
+    def hdr(txt, code="CBA", name="COMMONWEALTH BANK OF AUSTRALIA."):
+        return F.CS.entity_in_header(F.CS.header_lines(txt, 25), code, name)["status"]
+    check("13 'Commonwealth Bank' / 'of Australia' on two cover lines is the target", hdr("Commonwealth Bank \nof Australia\n2026\nAnnual Report\nFor personal use only") == "header_ok")
+    check("13 wrapped name followed by 'Limited' is still the target", hdr("Commonwealth Bank \nof Australia Limited\n2026") == "header_ok")
+    check("13 wrapped name that continues into a longer entity is caught", hdr("Commonwealth Bank\nof Australia Superannuation Fund\n2026") == "longer")
+    check("13 half a name on its own is not a match", hdr("Annual Report\nCommonwealth Bank") == "none")
+    check("13 an unrelated heading line is not glued to the next", hdr("Notice of Annual General Meeting of the Commonwealth.\nBank of Australia pays") == "none")
+
+# ---------------------------------------------------------------- 14) December year-ends are labelled by the meeting year; US filers
+anns = {("LYL", 2026): [ann("2025 Annual Report", "http://t/dec", 8_000_000)]}
+eng, rep, d, lg = run("LYL", anns, {"http://t/dec": pdf(90, 4500, "d")}, {"http://t/dec": "confirmed"}, F.Options(cgs=False, nom=False))
+ar = [x for x in rep["docs"] if x["kind"] == "AR"][0]
+check("14 '2025 Annual Report' lodged in 2026 is the 2026 AR (meeting-year label)", ar["year"] == 2026 and ar["file"] == "LYL_2026_AR.pdf" and (d / "LYL_2026_AR.pdf").exists(), (ar["year"], ar["file"]))
+anns = {("LYL", 2026): [ann("2026 Annual Report", "http://t/jun", 8_000_000)]}
+eng, rep, d, lg = run("LYL", anns, {"http://t/jun": pdf(90, 4500, "j")}, {"http://t/jun": "confirmed"}, F.Options(cgs=False, nom=False))
+ar = [x for x in rep["docs"] if x["kind"] == "AR"][0]
+check("14 '2026 Annual Report' lodged in 2026 stays 2026", ar["year"] == 2026 and ar["file"] == "LYL_2026_AR.pdf", (ar["year"], ar["file"]))
+anns = {("NEM", 2026): [ann("2025 Annual Report to Security Holders", "http://t/n1", 8_700_000), ann("2025 Annual Report (10-K)", "http://t/n2", 4_800_000),
+                        ann("Appendix 4G and Corporate Governance Statement", "http://t/n3", 500_000)]}
+eng, rep, d, lg = run("NEM", anns, {"http://t/n1": pdf(90, 8000, "a"), "http://t/n2": pdf(90, 4500, "b"), "http://t/n3": pdf(12, 500, "c")},
+                      {"http://t/n1": "confirmed", "http://t/n2": "confirmed", "http://t/n3": "confirmed"}, F.Options(nom=False))
+ars = [x for x in rep["docs"] if x["kind"] == "AR"]
+check("14 US filer: the Form 10-K is tried first and saved as the AR", ars and ars[0]["headline"].endswith("(10-K)") and ars[0]["file"] == "NEM_2026_AR.pdf", ars and (ars[0]["headline"], ars[0]["file"]))
+check("14 US filer: no CGS or REM search, and a LOW note says why", not [x for x in rep["docs"] if x["kind"] in ("CGS", "REM")]
+      and any(c[0] == "LOW" and "US filer" in c[1] for c in rep["concerns"]), [x["kind"] for x in rep["docs"]])
+anns = {("NEM", 2026): [ann("Form 10-K", "http://t/k", 4_800_000)]}
+eng, rep, d, lg = run("NEM", anns, {"http://t/k": pdf(90, 4500, "k")}, {"http://t/k": "confirmed"}, F.Options(cgs=False, nom=False))
+ars = [x for x in rep["docs"] if x["kind"] == "AR"]
+check("14 US filer: a bare 'Form 10-K' headline is an AR candidate", ars and ars[0]["status"] == "saved", ars and ars[0]["status"])
+anns = {("LYL", 2026): [ann("Annual Report 10-K", "http://t/k", 4_800_000)]}
+eng, rep, d, lg = run("LYL", anns, {"http://t/k": pdf(90, 4500, "k")}, {"http://t/k": "confirmed"}, F.Options(cgs=False, nom=False))
+eng, rep, d, lg = run("LYL", anns, {"http://t/k": pdf(90, 4500, "k")}, {"http://t/k": "confirmed"}, F.Options(nom=False))
+check("14 non-US company: CGS is still searched and there is no US note", any(x["kind"] == "CGS" for x in rep["docs"]) and not any("US filer" in c[1] for c in rep["concerns"]), [x["kind"] for x in rep["docs"]])
+
 print("\nALL FIX TESTS PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

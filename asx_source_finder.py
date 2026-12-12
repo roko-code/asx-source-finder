@@ -122,8 +122,17 @@ AR_SELECTION_CASES = [
         "exclude": ["Concise", "Notice", "Proxy", "Presentation", "Explanatory",
                     "Note", "Addendum", "Clarification", "Erratum", "Correction",
                     "Letter", "Covering", "Dividend", "Extract"],
-        "min_pages": 50,
-        "min_size_bytes": 2_000_000,  # 2 MB
+        "min_pages": 30,             # 1.2.6: was 50 pages / 2 MB, which rejected genuine small-fund and US 10-K reports (CLW, GCI, GLS, MFF, QRI, RMD)
+        "min_size_bytes": 500_000,
+    },
+    {
+        "name": "financial_report",    # "FY2026 Financial Report": a full-year statutory report that is not called "Annual"
+        "pattern": r"\bFinancial Report\b",
+        "exclude": ["Concise", "Notice", "Proxy", "Presentation", "Explanatory",
+                    "Note", "Addendum", "Clarification", "Erratum", "Correction",
+                    "Letter", "Covering", "Dividend", "Extract"],
+        "min_pages": 30,
+        "min_size_bytes": 500_000,
     },
     {
         "name": "audited_financial",
@@ -208,7 +217,7 @@ for _case in AR_SELECTION_CASES:
             _case["exclude"].append(_word)
 
 # "Q2 2024 Financial Statements", "H1 Results", "six months ended ..." are interim documents, never the annual report
-INTERIM_RE = re.compile(r"\b(?:Q[1-4]|[1-4]Q|H[12]|[12]H)\b|\b(?:3|6|9|three|six|nine)[\s-]*months?\b", re.IGNORECASE)
+INTERIM_RE = re.compile(r"\b(?:Q[1-4]|[1-4]Q|H[12]|[12]H)\b|\b[12]H(?:FY)?\d{2,4}\b|\bH[12]FY\d{2,4}\b|\bFY\d{2,4}[\s-]*[12]H\b|\b(?:3|6|9|three|six|nine)[\s-]*months?\b", re.IGNORECASE)
 
 REVIEW_DIR = "_review"   # closest candidates the checker called WRONG are kept here, never under the standard file name
 
@@ -443,7 +452,7 @@ def extract_report_year(headline: str, pub_year: int) -> int:
 # Every other case (Appendix 4E, full year results, FY results ...) is a FALLBACK document: it is saved as
 # <CODE>_<year>_AR_<case>.pdf so it cannot be mistaken for an annual report, and is flagged in the log
 # and in download_summary_*.csv. Rename it yourself if you decide it is acceptable.
-PRIMARY_AR_CASES = {"annual_report", "integrated_report"}
+PRIMARY_AR_CASES = {"annual_report", "financial_report", "integrated_report"}
 
 _MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
 _HELD_RE = re.compile(
@@ -506,7 +515,7 @@ except Exception as _e:            # the checker is optional: the finder still d
     CS_ERROR = str(_e)
 
 APP_NAME = "ASX Source Finder"
-APP_VERSION = "1.2.3 (10 Dec 2026)"
+APP_VERSION = "1.2.6 (12 Dec 2026)"
 RANK = {None: 0, "confirmed": 0, "suspect": 1, "wrong": 2}
 
 
@@ -554,8 +563,9 @@ class _LogAdapter:
 
 
 class Options:
-    def __init__(self, ar=True, cgs=True, nom=True, vi=True, check=True, verify_pdfs=True, skip_existing=True, rem=True, company_folders=False):
+    def __init__(self, ar=True, cgs=True, nom=True, vi=True, check=True, verify_pdfs=True, skip_existing=True, rem=True, company_folders=False, lookback=True):
         self.ar, self.cgs, self.nom, self.vi = ar, cgs, nom, vi
+        self.lookback = lookback   # 1.2.6: if no usable AR is found for the meeting year, look at the year before (AGM-year labelling)
         self.rem = rem
         self.company_folders = company_folders   # v1.2: put each company's files in <folder>\<CODE>\ (window and --cli turn this on)
         self.check, self.verify_pdfs, self.skip_existing = check, verify_pdfs, skip_existing
@@ -647,7 +657,7 @@ class SourceFinder:
     def _extras(r):
         if not r:
             return {}
-        keys = ["entity_found", "entity_match_type", "abn_match", "abn_expected", "period_end_found", "period_ok",
+        keys = ["entity_found", "entity_match_type", "abn_match", "abn_expected", "period_end_found", "period_end_date", "period_ok",
                 "doctype_guess", "contents_page_pdf", "remuneration_report_page_printed",
                 "corporate_governance_page_printed", "cg_statement_separate", "page_offset_pdf_minus_printed",
                 "cover_letter_attachments", "cover_letter_detected", "combined_cgs_4g", "meeting_date",
@@ -688,13 +698,15 @@ class SourceFinder:
                       tried=item.get("tried", 0))
         if review:
             self._log(f"{rep['code']} {spec['kind']} {item['lyear']}: no right document found; the closest candidate was WRONG "
-                      f"and is kept in {REVIEW_DIR}{os.sep} as {name} ({item['pages']} pages, {item['size'] // 1024} KB)", "warning")
+                      f"and is kept in {REVIEW_DIR}{os.sep} as {name} ({item['pages']} pages, {item['size'] // 1024} KB)"
+                      + ((" - " + str(((r or {}).get("reasons") or [""])[0])[:150]) if (r or {}).get("reasons") else ""), "warning")
             return d
         rep["_names"].add(name)
         lvl = "success" if v in (None, "confirmed") and not fb else "warning"
         self._log(f"{rep['code']} {spec['kind']} {item['lyear']}: saved {name} "
                   f"({item['pages']} pages, {item['size'] // 1024} KB)" + (f" - {v.upper()}" if v else "")
-                  + (" - FALLBACK" if fb else ""), lvl)
+                  + (" - FALLBACK" if fb else "")
+                  + ((" - " + str(((r or {}).get("reasons") or [""])[0])[:150]) if v in ("suspect", "wrong") and (r or {}).get("reasons") else ""), lvl)
         return d
 
     def _existing(self, rep, spec, ctx):
@@ -725,7 +737,7 @@ class SourceFinder:
         ex = self._existing(rep, spec, ctx)
         if ex:
             return ex
-        best, other, tries = None, None, 0
+        best, other, tries, short_ok = None, None, 0, None
         for cand in cands:
             if self.should_stop() or tries >= self.MAX_TRIES[kind]:
                 break
@@ -762,8 +774,15 @@ class SourceFinder:
             item = {"cand": cand, "data": data, "lyear": lyear, "case": case, "pages": pages, "size": size,
                     "fallback": fb, "result": r, "v": v, "tried": tries}
             if v in (None, "confirmed") and not fb:
+                if kind == "NOM" and (pages or 0) < 5 and tries < min(len(cands), self.MAX_TRIES[kind]):
+                    # 1.2.6: a 1-4 page 'notice' is usually a release or covering letter (RIO, PRN, WAF); look at the other candidates for the full notice first
+                    t["outcome"] = f"confirmed but only {pages} page(s); other candidates are tried for a fuller notice first"
+                    if short_ok is None:
+                        short_ok = item
+                    continue
                 t["outcome"] = "accepted" + ("" if v else " (not checked)")
-                return self._finalize(rep, spec, item, ctx)
+                return self._finalize(rep, spec, item, ctx, (f"only a short notice ({pages} page(s)) was confirmed; check that it is the full notice"
+                                                             if kind == "NOM" and (pages or 0) < 5 else ""))
             if fb and v in (None, "confirmed"):
                 t["outcome"] = f"fallback document ({case}); kept as a last resort" + (f"; {v.upper()}" if v else "")
             else:
@@ -771,6 +790,11 @@ class SourceFinder:
                 t["outcome"] = f"{(v or '').upper()}: {first}"[:220]
             if best is None or (RANK[v], 1 if fb else 0) < (RANK[best["v"]], 1 if best["fallback"] else 0):
                 best = item
+        if short_ok is not None:
+            for tt in trials:
+                if tt.get("url") == short_ok["cand"]["url"]:
+                    tt["outcome"] = "accepted (the only confirmed notice; it is short)"
+            return self._finalize(rep, spec, short_ok, ctx, f"only a short notice ({short_ok['pages']} page(s)) was confirmed; check that it is the full notice")
         if best is not None:
             note = ""
             if best["v"] == "wrong":
@@ -795,7 +819,12 @@ class SourceFinder:
     # ---- document specs
     def _spec_ar(self, code, y):
         def label(c, data):
-            return extract_report_year(c["headline"], c["search_year"]), "headline", c["case"]
+            hy, sy = extract_report_year(c["headline"], c["search_year"]), c["search_year"]
+            if hy == sy - 1:
+                # "2025 Annual Report" lodged in 2026: a December (or similar) year-end. The pack is labelled by the meeting
+                # year, so this is the 2026 annual report (financial year 2025, 2026 AGM).
+                return sy, f"headline year {hy} is the financial year; lodged in {sy}, so labelled by the {sy} meeting", c["case"]
+            return hy, "headline", c["case"]
 
         def validate(c, data):
             case = c["_case_obj"]
@@ -828,7 +857,7 @@ class SourceFinder:
     def _rem_followup(self, rep, ctx, code, y, ar_doc):
         """The checker did not find a remuneration report in this annual report (by contents or by scan):
         look for a separate remuneration report announcement for the same year."""
-        if not self.opts.rem or self.should_stop():
+        if not self.opts.rem or self.should_stop() or rep.get("us_filer"):
             return None
         if ar_doc["status"] not in ("saved", "existing") or ar_doc.get("verdict") == "wrong":
             return None
@@ -850,6 +879,89 @@ class SourceFinder:
         if doc["status"] == "missing":
             self._log(f"{code} REM {y}: no separate remuneration report found" + (f" ({len(cands)} candidate headlines)" if cands else ""), "warning")
         return doc
+
+    LOOKBACK_MIN_DAYS, LOOKBACK_MAX_DAYS = 30, 340     # period end must precede the meeting by 1 to 11 months
+
+    def _ar_lookback(self, rep, ctx, code, y):
+        """1.2.6. The rule is simple: every document year is the AGM year. A company whose financial year ends in, say, September lodges its
+        annual report in y-1 for a meeting in y, so the search of year y does not see it. When there is no usable AR for y, look in the y-1
+        announcements. The report is accepted only if its period end lies 1 to 11 months before this year's meeting date (read from the
+        notice of meeting), so the previous meeting's report is never taken. Without a meeting date no look-back is made."""
+        old = next((d for d in rep["docs"] if d["kind"] == "AR" and d["year"] == y), None)
+        if old is None or rep.get("us_filer"):
+            return
+        reasons = " ".join(old.get("reasons") or [])
+        weak = old["status"] in ("missing", "review") or (old.get("verdict") in ("suspect", "wrong")
+                                                        and re.search(r"prior year|outside expected", reasons))
+        if not weak:
+            return
+        nom = next((d for d in rep["docs"] if d["kind"] == "NOM" and d["year"] == y and d["status"] in ("saved", "existing")), None)
+        md = ((nom or {}).get("extras") or {}).get("meeting_date")
+        try:
+            mdate = datetime.strptime(md, "%Y-%m-%d").date() if md else None
+        except ValueError:
+            mdate = None
+        if mdate is None:
+            self._log(f"{code} AR {y}: look-back to {y - 1} not made: no meeting date could be read from a notice of meeting", "info")
+            old["info"] = list(old.get("info") or []) + [f"look-back to {y - 1} was not made because no meeting date was available"]
+            return
+        self._status(f"{code} {y}: no usable annual report; looking in the {y - 1} announcements (AGM-year rule)...")
+        cands = []
+        for ann in self._ann(code, y - 1):
+            case = select_report_case(ann.get("headline", ""))
+            if case:
+                c = self._cand(ann, y, case["name"])
+                c["_case_obj"] = case
+                cands.append(c)
+        prio = {c["name"]: i for i, c in enumerate(AR_SELECTION_CASES)}
+        cands.sort(key=lambda c: (prio.get(c["case"], 99), -c["size"]))
+        if not cands:
+            self._log(f"{code} AR {y}: look-back found no annual-report headline in {y - 1}", "info")
+            return
+        spec = self._spec_ar(code, y)
+        name = spec["name_fn"](y, None)
+        old_path = self.download_dir / name
+        backup = old_path.read_bytes() if (old["status"] in ("saved", "existing") and old_path.exists()) else None
+        idx = rep["docs"].index(old)
+        rep["docs"].remove(old)
+        rep["_names"].discard(name)
+        before = len(rep["docs"])
+        keep_flag, self.opts.skip_existing = self.opts.skip_existing, False     # search ASX even though a file with this name exists
+        try:
+            new = self._acquire(rep, ctx, spec, cands)
+        finally:
+            self.opts.skip_existing = keep_flag
+        good = False
+        pend = (new.get("extras") or {}).get("period_end_date")
+        if new["status"] in ("saved", "existing") and new.get("verdict") in (None, "confirmed", "suspect"):
+            try:
+                days = (mdate - datetime.strptime(pend, "%Y-%m-%d").date()).days if pend else None
+            except ValueError:
+                days = None
+            good = days is not None and self.LOOKBACK_MIN_DAYS <= days <= self.LOOKBACK_MAX_DAYS
+            if not good:
+                new["info"] = list(new.get("info") or []) + [f"look-back candidate rejected: period end {pend} is not 1 to 11 months before the {mdate.isoformat()} meeting"]
+        if good:
+            new["note"] = (f"found by look-back: lodged in {y - 1} for the {y} meeting ({mdate.isoformat()}); period end {pend}. "
+                           f"Labelled by the meeting year ({y}).")
+            self._log(f"{code} AR {y}: found by look-back in {y - 1} announcements ({new['file']})", "info")
+            self._rem_followup(rep, ctx, code, y, new)
+            return
+        # not usable: take the look-back result out again and put the original record (and file) back
+        for d in list(rep["docs"][before:]):
+            if d is new or d["kind"] == "AR":
+                rep["docs"].remove(d)
+        for pth in (self.download_dir / name, self.download_dir / REVIEW_DIR / name):
+            try:
+                if pth.exists() and new["status"] in ("saved", "review"):
+                    pth.unlink()
+            except OSError:
+                pass
+        if backup is not None:
+            old_path.write_bytes(backup)
+        rep["_names"].add(name) if old["status"] in ("saved", "existing") else None
+        old["info"] = list(old.get("info") or []) + [f"look-back to {y - 1}: {len(cands)} candidate(s) tried; none had a period end 1 to 11 months before the meeting"]
+        rep["docs"].insert(min(idx, len(rep["docs"])), old)
 
     def _spec_nom(self, code, y):
         def label(c, data):
@@ -913,6 +1025,7 @@ class SourceFinder:
                              "Delete the old files first, or untick 'Keep files already in the folder', to search afresh."
                              if self.opts.skip_existing else ". 'Keep files already in the folder' is off, so they will be replaced."), "warning")
 
+            rep["us_filer"] = (rep.get("registry_row") or {}).get("doc_profile_suggested") == "US"
             if self.opts.ar:
                 for y in range(start_y, end_y + 1):
                     if self.should_stop():
@@ -921,21 +1034,26 @@ class SourceFinder:
                     cands = []
                     anns_y = self._ann(code, y)
                     rep.setdefault("ann_counts", {})[y] = len(anns_y)
+                    us = (rep.get("registry_row") or {}).get("doc_profile_suggested") == "US"
                     for ann in anns_y:
                         case = select_report_case(ann.get("headline", ""))
+                        if case is None and us and re.search(r"\b10-?K\b", ann.get("headline", ""), re.I) and not INTERIM_RE.search(ann.get("headline", "")):
+                            case = next((x for x in AR_SELECTION_CASES if x["name"] == "annual_report"), None)
                         if case:
                             c = self._cand(ann, y, case["name"])
                             c["_case_obj"] = case
                             cands.append(c)
                     prio = {c["name"]: i for i, c in enumerate(AR_SELECTION_CASES)}
                     cands.sort(key=lambda c: (prio.get(c["case"], 99), -c["size"]))
+                    if us:      # US filer: the Form 10-K is the annual report
+                        cands.sort(key=lambda c: 0 if re.search(r"\b10-?K\b", c["headline"], re.I) else 1)
                     doc = self._acquire(rep, ctx, self._spec_ar(code, y), cands)
                     self._rem_followup(rep, ctx, code, y, doc)
                     if doc["status"] == "missing":
                         self._log(f"{code} AR {y}: no annual report found" + (f" ({len(cands)} candidate headlines)" if cands else f" (ASX listed {len(anns_y)} announcement(s) for {y}; none had an annual-report type headline)"), "warning")
                     tick()
 
-            if self.opts.cgs and not self.should_stop():
+            if self.opts.cgs and not self.should_stop() and not rep["us_filer"]:
                 self._status(f"{code} {end_y}: searching governance statements...")
                 cg = [self._cand(a, end_y) for a in self._ann(code, end_y) if is_cgs_report(a.get("headline", ""))]
                 cg.sort(key=lambda c: (0 if re.search(r"corporate governance statement", c["headline"], re.I) else 1, -c["size"]))
@@ -963,6 +1081,12 @@ class SourceFinder:
                 if doc["status"] == "missing":
                     self._log(f"{code} NOM {end_y}: no notice of meeting found", "warning")
                 tick()
+
+            if self.opts.ar and self.opts.lookback and not self.should_stop():
+                try:
+                    self._ar_lookback(rep, ctx, code, end_y)
+                except Exception as e:      # never let the look-back stop the run
+                    self._log(f"{code} AR {end_y}: look-back failed: {e}", "warning")
 
             if self.opts.vi and not self.should_stop():
                 self._status(f"{code}: ASA VI / AGM reports...")
@@ -1173,6 +1297,9 @@ def assess(rep):
     ctx, row = rep.get("ctx") or {}, rep.get("registry_row") or {}
     if CS is None:
         C.append(("HIGH", f"The identity checker could not be loaded ({CS_ERROR}); files were downloaded but NOT checked."))
+    if rep.get("us_filer"):
+        C.append(("LOW", f"{code} is a US filer: the annual report is the Form 10-K, the notice of meeting is the Proxy Statement, and the "
+                         "governance and remuneration material is inside the proxy, so CGS and REM were not searched for."))
     if not row:
         C.append(("MED", f"{code} is not in the ASA company registry, so there is no ABN or registered name on record. "
                          "The check relies on the name printed in the document only (weaker identity evidence)."))
@@ -1258,7 +1385,7 @@ def assess(rep):
             rem_docs = [x for x in rep["docs"] if x["kind"] == "REM" and x["year"] == y]
             if by == "scan":
                 C.append(("LOW", f"{who}: the remuneration report is not listed on the contents page; its heading was found by scanning, at PDF page {ex.get('remuneration_report_pdf_page_found')}."))
-            elif by is None and "remuneration_report_located_by" in ex and v != "wrong":
+            elif by is None and "remuneration_report_located_by" in ex and v != "wrong" and not rep.get("us_filer"):
                 part = "" if ex.get("remuneration_scan_complete") is not False else " (the scan stopped at its time limit, so it was only partial)"
                 if rem_docs:
                     rd = rem_docs[0]
@@ -1385,9 +1512,9 @@ def render_report(rep, eng) -> str:
 class SourceFinderApp:
     def __init__(self, root):
         self.root = root
-        root.title(f"{APP_NAME} v{APP_VERSION}  -  find, download and check FY pack documents")
-        root.geometry("980x780")
-        root.minsize(860, 640)
+        root.title(f"{APP_NAME} v{APP_VERSION}  -  Find and download source documents for the ASA monitor pack")
+        root.geometry("980x880")
+        root.minsize(860, 720)
         APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.download_dir = DEFAULT_DOWNLOAD_DIR
         self.task_queue = queue.Queue()
@@ -1450,6 +1577,16 @@ class SourceFinderApp:
         ttk.Checkbutton(r2, text="One folder per company (<folder>\\<CODE>)", variable=self.v_cf).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r2, text="Reject tiny files", variable=self.v_verify).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(r2, text="Keep files already in the folder", variable=self.v_skip).pack(side=tk.LEFT)
+
+        note = ttk.LabelFrame(f, text="Important note: how files are labelled", padding=10)
+        note.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(note, justify=tk.LEFT, wraplength=920, text=(
+            "Every downloaded file is named <code>_<year>_<type>.pdf, for example ORG_2026_AR.pdf (AR = annual report, CGS = corporate governance "
+            "statement, NOM = notice of meeting, REM = separate remuneration report). ASA material is saved in the vi_reports folder.\n"
+            "Year labelling rule: the <year> is always the year of the company's AGM, even when the document itself describes the previous "
+            "period. A report for the year ended 31 December 2025, published in early 2026 for a 2026 AGM, is labelled 2026. A report for the year "
+            "ended 30 September 2025, lodged in late 2025 for an AGM in February 2026, is also labelled 2026. Earlier years follow the same rule "
+            "(2025 = the report that went with the 2025 AGM).")).pack(anchor=tk.W)
 
         b = ttk.Frame(f)
         b.pack(fill=tk.X, pady=(0, 8))

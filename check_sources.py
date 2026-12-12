@@ -392,6 +392,14 @@ def _is_id_label(w):
     return wl in ("abn", "acn", "arbn") or bool(re.match(r"(?:abn|acn|arbn)\d", wl))
 
 
+_PERIOD_TOKEN = re.compile(r"^(?:fy|h[12]|[12]h)?'?\d{2,4}$", re.I)
+
+
+def _is_period_token(w):
+    """'FY2023', 'FY23', '2023', 'H1': a period label after the name ('LYCOPODIUM LIMITED FY2023 FINANCIAL REPORT'), not a longer entity name."""
+    return bool(_PERIOD_TOKEN.match(w.strip(".,:;'")))
+
+
 def classify_hit(line, start, end, next_line, code):
     """Classify what follows a target-name hit. Returns (status, info)."""
     post = line[end:]
@@ -417,13 +425,14 @@ def classify_hit(line, start, end, next_line, code):
             return "longer", " ".join(next_line.split()[:4])
         return "ok", None
     w = m.group(1)
-    if w[0].islower() or w.lower().strip(".'") in _STOP_SET or w.lower() in _LEGAL_SET or _is_id_label(w):
+    if w[0].islower() or w.lower().strip(".'") in _STOP_SET or w.lower() in _LEGAL_SET or _is_id_label(w) or _is_period_token(w):
         return "ok", None
     words = [w]
     p = m.end()
     while len(words) < 4:
         m2 = re.match(r"\s+([A-Z][\w&'.\-]*)", rest[p:])
-        if not m2 or m2.group(1).lower().strip(".'") in _STOP_SET or m2.group(1).lower() in _LEGAL_SET or _is_id_label(m2.group(1)):
+        if (not m2 or m2.group(1).lower().strip(".'") in _STOP_SET or m2.group(1).lower() in _LEGAL_SET
+                or _is_id_label(m2.group(1)) or _is_period_token(m2.group(1))):
             break
         words.append(m2.group(1))
         p += m2.end()
@@ -577,6 +586,35 @@ def entity_in_header(lines, code, company_name):
                     return out
                 if st == "longer" and longer is None:
                     longer = (flat(m.group(0)), info)
+    # a name wrapped over two or three cover lines ("Commonwealth Bank" / "of Australia"): match on the joined lines,
+    # accepting only a match that really crosses a line break
+    if longer is None:
+        for li in range(len(lines)):
+            for span in (2, 3):
+                if li + span > len(lines):
+                    continue
+                parts = lines[li:li + span]
+                if any(len(x) > 60 for x in parts[:-1]) or any(re.search(r"[.:;!?]$", x.strip()) for x in parts[:-1]):
+                    continue
+                joined = " ".join(parts).replace("&", " & ")
+                cuts, pos = [], 0
+                for x in parts[:-1]:
+                    pos += len(x.replace("&", " & ")) + 1
+                    cuts.append(pos)
+                nxt = lines[li + span] if li + span < len(lines) else ""
+                for v, r_ in regs:
+                    for m in r_.finditer(joined):
+                        if not any(m.start() < c < m.end() for c in cuts) or not pre_is_clean(joined[:m.start()]):
+                            continue
+                        st, info = classify_hit(joined, m.start(), m.end(), nxt, code)
+                        if st in ("ok", "target_code"):
+                            out.update(status="header_ok", matched=flat(m.group(0)), type="name" if st == "ok" else "name+code")
+                            return out
+                        if st == "other_code":
+                            out.update(status="other_code", matched=flat(m.group(0)), other_codes=info, type="name")
+                            return out
+                        if st == "longer" and longer is None:
+                            longer = (flat(m.group(0)), info)
     # letter-spaced / unspaced cover headings: compare squeezed text, with the same continuation test
     if longer is None:
         for line in lines:
@@ -1083,6 +1121,8 @@ def abn_apply(V, res, recs, invalid, ctx, cover_lines, code, company_name):
         if not own_ident and company_name:
             cl = [x.replace("&", " & ") for x in cover_lines]
             own_ident = any(_name_regex(v).search(x) for v in name_variants(company_name) for x in cl)
+            if not own_ident:       # name wrapped over two cover lines
+                own_ident = any(_name_regex(v).search(a_ + " " + b_) for v in name_variants(company_name) for a_, b_ in zip(cl, cl[1:]))
         if not own_ident and code:
             own_ident = any(code.upper() in lc for lc in
                             ([c.strip().upper() for c in re.split(r"\s*(?:,|/|&|\|)\s*(?:ASX\s*[:\-]?\s*)?", mc.group(1))]
@@ -1269,11 +1309,12 @@ AR_TITLE_RX = rx(r"\b(?:annual\s+report|corporate\s+report|integrated\s+report|a
 AR_TITLE_SQ = ("annualreport", "corporatereport", "integratedreport", "annualfinancialreport")
 
 NOM_ANY_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:20\d\d\s+)?(?:annual\s+general\s+meetings?|agms?|annual\s+meetings?|meetings?)\b")
-NOM_AGM_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:20\d\d\s+)?(?:annual\s+general\s+meetings?|agms?|annual\s+meetings?)\b")
+NOM_AGM_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:20\d\d\s+)?(?:annual\s+general\s+meetings?|agms?|annual\s+(?:(?:share|stock)holders?\W*s?\s+)?meetings?)\b")
 NOM_OTHER_RX = rx(r"notice\s+of\s+(?:an?\s+|the\s+)?(?:20\d\d\s+)?(?:extraordinary\s+general\s+meeting|special\s+general\s+meeting|"
                   r"general\s+meeting|scheme\s+meeting|court[\s\-]convened\s+(?:scheme\s+)?meeting|class\s+meeting|"
                   r"meeting\s+of\s+(?:shareholders|unitholders|members|security\s?holders)|egm|"
                   r"general\s+meeting\s+and\s+explanatory)")
+AGM_BODY_RX = rx(r"annual\s+general\s+meeting|annual\s+(?:(?:share|stock)holders?\W{0,2}s?\s+)?meeting|annual\s+meeting\s+of\s+(?:share|stock)?holders|annual\s+meeting\s+of\s+members")
 NOT_AGM_BODY_RX = rx(r"extraordinary\s+general\s+meeting|special\s+general\s+meeting|scheme\s+meeting|scheme\s+of\s+arrangement|"
                      r"court[\s\-]convened|class\s+meeting|asset\s+sale|sale\s+of\s+(?:the\s+)?(?:company'?s?\s+)?(?:assets|business)")
 CGS_TITLE_RX = rx(r"corporate\s+governance(?:\s+statement)?")
@@ -1769,6 +1810,110 @@ def head_lines_match(text, regex, nlines=10, sq=None):
     return False
 
 
+_REM_LOOSE_RX = rx(r"^\W*(?:(?:\d{1,2}[.)]|section\s+\d{1,2})\s+)?(?:(?:20\d\d|fy\s?\d{2,4})\s+)?(?:(?:audited|abridged|unaudited)\s+)*"
+                   r"(?:(?:directors'?\s+|annual\s+|financial\s+)report\s*[\u2013\u2014\-:|>]+\s*)?" + REM_ANY +
+                   r"(?:\s*[\u2013\u2014\-:(]\s*(?:audited|unaudited)\s*\)?)?\s*$")
+_REM_RUNHEAD_RX = rx(REM_ANY + r"\s*$")
+_CONTINUED_RX = re.compile(r"\s*[\(\[\-\u2013\u2014]?\s*(?:conti\s?nued|cont'?d\.?)\s*[\)\]]?\s*$", re.I)
+_REM_START_MARK_RX = rx(r"^\W*\(?\s*start\s+of\s+(?:the\s+)?(?:audited\s+)?remuneration\s+report|"
+                        r"(?:presents?|submits?|are\s+pleased\s+to\s+present)\s+(?:the\s+|our\s+)?(?:\d{4}(?:/\d{2,4})?\s+|fy\s?\d{2,4}\s+)?(?:audited\s+)?remuneration\s+report|"
+                        r"remuneration\s+report\s+(?:has\s+been\s+|is\s+)?(?:set\s+out|structured|organi[sz]ed|divided)\s+(?:under|into|as\s+follows|in\s+the\s+following)")
+_RUNHEAD_STOP = {"the", "our", "this", "in", "to", "of", "see", "and", "a", "an", "refer", "with", "on", "for", "within", "from"}
+
+
+def rem_head_loose(text):
+    """Remuneration Report heading as a page heading or running head that head_lines_match misses: a page number or
+    '(continued)' after it, 'Audited' / '2026' / "Directors' Report -" before it, or a running head after another label
+    ('Remuneration outcomes for FY2026   Remuneration Report'). Not used on contents-like pages (many lines ending in a page number)."""
+    lines = [flat(x) for x in text.split("\n") if flat(x)]
+    if len(lines) < 3:
+        return False
+    contents_like = sum(1 for ln in lines if re.search(r"[A-Za-z\)]\s\d{1,3}$", ln)) >= 6
+    if any(_REM_START_MARK_RX.search(ln) for ln in lines[:14]):
+        return True
+    cands = lines[:10] + lines[-6:]
+    for ln in cands:
+        if len(ln) > 100:
+            continue
+        if contents_like and re.search(r"\s\d{1,3}$", ln):
+            continue
+        s = re.sub(r"\s+\d{1,3}$", "", ln).strip()
+        s = _CONTINUED_RX.sub("", s).strip()
+        s = re.sub(r"\s+\d{1,3}$", "", s).strip()
+        if not s or s.endswith((".", ",", ";", ":")):
+            continue
+        if _REM_LOOSE_RX.search(s):
+            return True
+        m = _REM_RUNHEAD_RX.search(s)
+        if m and m.start() > 0:
+            before = s[:m.start()].split()
+            if 0 < len(before) <= 6 and before[-1].lower().strip("'\u2019") not in _RUNHEAD_STOP and not re.search(r"\b(?:see|refer|page|pages)\b", s, re.I):
+                return True
+    return False
+
+
+def _g4_title_line(tp):
+    """'Appendix 4G' as a title line of the page, not as a bullet or a sentence in a cover note
+    (an ASX release listing 'Appendix 4G' among separately lodged documents is not itself the 4G)."""
+    for ln in (tp or "").splitlines():
+        if not G4_TITLE_RX.search(ln):
+            continue
+        st = ln.strip()
+        if re.match(r"^[\u2022\u25CF\u25AA\-\u2013*\u00b7]", st):
+            continue
+        if len(st.split()) > 18:
+            continue
+        return True
+    return False
+
+
+BODY_NAME_CONFIRM_MENTIONS = 4
+_ENTITY_SUFFIX_RX = re.compile(r"\b(?:limited|ltd|plc|inc|incorporated|corporation|corp|company|holdings|group|trust|fund|nl|pty|llc|lp|ag|n\.?v|s\.?a|reit|partners|bank|capital|resources|energy|mining|minerals)\b", re.I)
+_PROVIDER_RX = re.compile(r"computershare|automic|link\s+market|boardroom|mufg|mpms|registry|registrar|investor\s+services|share\s*registry|"
+                          r"auditor|pricewaterhouse|\bpwc\b|deloitte|\bkpmg\b|ernst|\bey\b|\bbdo\b|grant\s+thornton|\brsm\b|moore\s+stephens|"
+                          r"law\s+firm|solicitor|\bcorrs\b|allens|herbert\s+smith|king\s*&\s*wood|ashurst|clayton\s+utz", re.I)
+
+
+_STRONG_SUFFIX_RX = re.compile(r"\b(?:limited|ltd|plc|inc|incorporated|corporation|corp|pty|nl|llc|lp|n\.?v)\b\.?", re.I)
+_HEADING_WORD_RX = re.compile(r"\b(?:management|risk|risks|review|report|details|overview|statement|governance|remuneration|directors?|key|summary|financial)\b", re.I)
+
+
+def _noise_entity(name):
+    """A name found near the cover that is not another listed entity: a section heading, a share registry, an auditor, a law firm."""
+    n = flat(name or "")
+    if not n:
+        return True
+    if _PROVIDER_RX.search(n):
+        return True
+    if not _ENTITY_SUFFIX_RX.search(n):
+        return True
+    return bool(_HEADING_WORD_RX.search(n)) and not _STRONG_SUFFIX_RX.search(n)
+
+
+def _declared_is_target(declared, company_name):
+    if not declared or not company_name:
+        return False
+    d = squeeze(re.sub(r"[.\s]+$", "", declared))
+    for v in name_variants(company_name):
+        v = squeeze(re.sub(r"[.\s]+$", "", v))
+        if v and len(v) >= 5 and (v == d or v in d or d in v):
+            return True
+    return False
+
+
+def _name_mentions(pages, company_name):
+    """Most occurrences of any name variant of the target in the text of the given pages (spacing and punctuation ignored)."""
+    if not company_name:
+        return 0
+    t = squeeze("\n".join(pages))
+    best = 0
+    for v in name_variants(company_name):
+        v = squeeze(v)
+        if v and len(v) >= 6:
+            best = max(best, t.count(v))
+    return best
+
+
 def foot_heading_with_number(text, regex, sq, printed):
     """Section label printed at the foot/sidebar immediately followed by the page's own printed number."""
     if printed is None:
@@ -1852,12 +1997,12 @@ def classify_notice(pages, ft8, V):
         if other_m:
             return "other"
         # plain "Notice of Meeting" / "Notice of Meeting of Shareholders": decide from the body
-        agm_body = bool(re.search(r"annual\s+general\s+meeting", ft8, re.I))
+        agm_body = bool(AGM_BODY_RX.search(ft8))
         not_agm_body = bool(NOT_AGM_BODY_RX.search(ft8))
         if agm_body and not (not_agm_body and not re.search(r"re-?elect|remuneration\s+report", ft8, re.I)):
             return "AGM"
         return "other"
-    agm_body = bool(re.search(r"annual\s+general\s+meeting", ft8, re.I))
+    agm_body = bool(AGM_BODY_RX.search(ft8))
     return "AGM" if agm_body else "other"
 
 
@@ -2087,17 +2232,33 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
     else:
         ent, etype = find_entity(first3, code, company_name)
         diff_reason = None
+        # section headings read as "entities" (Risk management, Executive Management), share registries and the like are not other
+        # entities; a declared entity that is the target itself (full stops, case, 'Limited' variants) is not a different one
+        odisplay_real = [x for x in odisplay if not _noise_entity(x)]
+        declared_real = None if (declared and _declared_is_target(declared, company_name)) else declared
         if ocodes:
             diff_reason = "cover shows different ASX code(s): %s" % ", ".join(ocodes)
-        elif company_name and declared:
-            diff_reason = "cover declares entity '%s'" % declared
-        elif company_name and odisplay:
-            diff_reason = "cover names other entity: %s" % ", ".join(odisplay[:3])
+        elif company_name and declared_real:
+            diff_reason = "cover declares entity '%s'" % declared_real
+        elif company_name and odisplay_real:
+            diff_reason = "cover names other entity: %s" % ", ".join(odisplay_real[:3])
         if ent:
             res["entity_found"], res["entity_match_type"] = ent, "body_only"
             res["checks_made"].append("entity searched in first 3 pages (body mention only)")
+            n_name = _name_mentions(p12, company_name)
             if diff_reason and (company_name or ocodes):
                 V.w("target only mentioned in body text and %s" % diff_reason)
+            elif abn_pos:
+                res["entity_match_type"] = "body_abn"
+                res["checks_made"].append("entity: name in body text + target ABN on the first 12 pages (cover has no printed name)")
+                V.warn("company name not printed in the cover header; matched by name in the body text and the target ABN")
+            elif declared and declared_real is None:
+                res["entity_match_type"] = "declared_name"
+                V.warn("cover declares the target entity ('%s'); not matched in the header block itself" % declared)
+            elif n_name >= BODY_NAME_CONFIRM_MENTIONS and not odisplay_real and not ocodes:
+                res["entity_match_type"] = "body_name_repeated"
+                res["checks_made"].append("entity: name repeated %d times on the first 12 pages, no other entity named (cover has no printed name)" % n_name)
+                V.warn("company name not printed in the cover header (designed cover?); it appears %d times on the first 12 pages and no other entity is named" % n_name)
             else:
                 V.s("target only mentioned in body text (%s); not in the cover header" % ent)
         else:
@@ -2173,7 +2334,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
     # CGS / 4G
     tops3 = [tops[i] for i in tx_idx[:3] if i < len(tops)]
     cgs_title = any(CGS_TITLE_RX.search(tp) for tp in tops3[:2])
-    g4_title = any(G4_TITLE_RX.search(tp) for tp in tops3[:2])
+    g4_title = any(_g4_title_line(tp) for tp in tops3[:2])
     g4_form_hits = sum(1 for r_ in G4_FORM_RX if r_.search(ft8))
     # "strong" 4G evidence = a form title; the yes/no sentence alone is only supporting evidence
     g4_key = bool(G4_FORM_RX[0].search(ft8))
@@ -2338,7 +2499,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
         first = None
         for i in range(min(n, 15)):
             tx_ = doc.text(i)
-            if tx_ and (head_lines_match(tx_, _REM_HEAD_RX, 12, _HEAD_SQ[id(_REM_HEAD_RX)]) or rem_body_start(tx_)):
+            if tx_ and (head_lines_match(tx_, _REM_HEAD_RX, 12, _HEAD_SQ[id(_REM_HEAD_RX)]) or rem_body_start(tx_) or rem_head_loose(tx_)):
                 first = i + 1
                 break
         if first:
@@ -2368,6 +2529,12 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
         res["period_end_found"] = praw
         res["period_end_date"] = pdate.isoformat()
         ok, why, ws = eval_period(pdate, year, fy_end_month)
+        # a December-year-end report that only prints the PRIOR year's end date (comparatives: 'compared with the year ended 31 Dec 2024')
+        # but is titled for the right year ('Annual Report 2025' for the 2026 AGM) is not a wrong-period document
+        if ok is False and pdate.month == 12 and pdate.year == year - 2 and (year - 1) in per["hint_years"] and fy_end_month in (None, 12):
+            ok, why = True, None
+            ws = list(ws) + ["only the prior year's period end (%s) is printed; the document is titled for %d" % (pdate.isoformat(), year - 1)]
+            res["period_end_note"] = "prior-year comparative end date; title year %d" % (year - 1)
         for w_ in ws:
             V.warn(w_)
         res["period_ok"] = ok
@@ -2504,7 +2671,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                         return j + 1
                     if foot_heading_with_number(tx_, regex, sqs, printed):
                         return j + 1
-                    if regex is _REM_HEAD_RX and rem_body_start(tx_):
+                    if regex is _REM_HEAD_RX and (rem_body_start(tx_) or rem_head_loose(tx_)):
                         return j + 1
                 return None
             rem_found = verify(rem_p, _REM_HEAD_RX)
@@ -2538,7 +2705,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                     if not tx:
                         continue
                     if need_rem and res["remuneration_report_pdf_page_found"] is None and (
-                            head_lines_match(tx, _REM_HEAD_RX, 10, _HEAD_SQ[id(_REM_HEAD_RX)]) or rem_body_start(tx)):
+                            head_lines_match(tx, _REM_HEAD_RX, 10, _HEAD_SQ[id(_REM_HEAD_RX)]) or rem_body_start(tx) or rem_head_loose(tx)):
                         res["remuneration_report_pdf_page_found"] = i + 1
                     if need_rem and rem_sep is None and res["remuneration_report_pdf_page_found"] is None:
                         rem_sep = rem_separate_in(tx)
