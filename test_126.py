@@ -59,7 +59,7 @@ check("EGM is not matched as AGM body", not C.AGM_BODY_RX.search("Extraordinary 
 # --- AR thresholds: small funds and a US 10-K pass, a 5-page cover letter does not
 case = next(c for c in F.AR_SELECTION_CASES if c["name"] == "annual_report")
 check("AR threshold <= 30 pages and <= 500 KB", case["min_pages"] <= 30 and case["min_size_bytes"] <= 500_000, (case["min_pages"], case["min_size_bytes"]))
-check("version is 1.2.6", F.APP_VERSION.startswith("1.2.6"), F.APP_VERSION)
+check("version is 1.2.x", F.APP_VERSION.startswith("1.2."), F.APP_VERSION)
 
 
 # ---------------------------------------------------------------- AGM-year look-back (engine, mocked ASX)

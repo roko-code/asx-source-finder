@@ -103,6 +103,8 @@ def cell(doc):
     if not doc:
         return "-"
     st, v = doc.get("status"), doc.get("verdict")
+    if doc.get("not_applicable"):
+        return "N/A"            # 1.2.7: e.g. a trust holds no AGM
     if st in ("missing", "failed"):
         return "MISSING"
     if st == "review":
@@ -138,7 +140,7 @@ def summarise(js, reg, rank):
         issues.append("NO_ASX_DATA")
     else:
         for k in ("AR", "NOM", "CGS", "REM"):
-            if cells[k] not in ("OK", "-"):
+            if cells[k] not in ("OK", "-", "N/A"):
                 issues.append(f"{k}:{cells[k]}")
     problem = ("NO_ASX_DATA" in issues or cells["AR"] in ("MISSING", "REVIEW", "WRONG") or cells["NOM"] in ("MISSING", "REVIEW", "WRONG")
                or sev.get("HIGH", 0) > 0)

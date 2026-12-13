@@ -131,6 +131,11 @@ def squeeze(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+def squeeze_noyear(s):
+    """squeeze() with a year label removed from a title: 'Notice of FY2026 Annual General Meeting' -> noticeofannualgeneralmeeting"""
+    return re.sub(r"(?:fy)?20\d\d|fy\d\d(?=annual|agm|general|meeting)", "", squeeze(s))
+
+
 def rx(pattern, flags=re.I):
     return re.compile(pattern, flags)
 
@@ -311,6 +316,13 @@ _GROUP_SUFFIX = rx(r"\b(?:group|holdings?|trust)\s*$")
 def name_variants(company_name):
     if not company_name:
         return []
+    if " | " in company_name:      # 1.2.7: "CURRENT NAME | FORMER NAME": documents lodged before a rename carry the former name
+        out = []
+        for part in company_name.split(" | "):
+            for v in name_variants(part):
+                if v not in out:
+                    out.append(v)
+        return out
     n = norm_text(company_name)
     n = n.replace("&", " and ")
     n = flat(re.sub(r"[^\w\s']", " ", n, flags=re.U))
@@ -845,6 +857,7 @@ def build_abn_context(code, cli_name, cli_abn, cli_alt, registry_arg, script_dir
         r_abn = ""
     if row:
         ctx["verification"] = row.get("abn_verification") or None
+        ctx["former_names"] = [x.strip() for x in re.split(r"[;|]", row.get("former_names", "")) if x.strip()]
         if not cli_name and row.get("company_name"):
             ctx["company_name"], ctx["name_source"] = row["company_name"], "registry"
     if cli_abn:
@@ -1308,13 +1321,13 @@ AR_TITLE_RX = rx(r"\b(?:annual\s+report|corporate\s+report|integrated\s+report|a
                  r"directors'?\s+report|remuneration\s+report|financial\s+report|annual\s+review)\b")
 AR_TITLE_SQ = ("annualreport", "corporatereport", "integratedreport", "annualfinancialreport")
 
-NOM_ANY_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:20\d\d\s+)?(?:annual\s+general\s+meetings?|agms?|annual\s+meetings?|meetings?)\b")
-NOM_AGM_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:20\d\d\s+)?(?:annual\s+general\s+meetings?|agms?|annual\s+(?:(?:share|stock)holders?\W*s?\s+)?meetings?)\b")
-NOM_OTHER_RX = rx(r"notice\s+of\s+(?:an?\s+|the\s+)?(?:20\d\d\s+)?(?:extraordinary\s+general\s+meeting|special\s+general\s+meeting|"
+NOM_ANY_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:(?:fy\s?)?20\d\d\s+)?(?:annual\s+general\s+meetings?|agms?|annual\s+meetings?|meetings?)\b")
+NOM_AGM_RX = rx(r"notice\s+of\s+(?:the\s+)?(?:(?:fy\s?)?20\d\d\s+)?(?:annual\s+general\s+(?:and\s+special\s+)?meetings?|annual\s+and\s+special\s+meetings?|agms?|annual\s+(?:(?:share|stock)holders?\W*s?\s+)?meetings?)\b")
+NOM_OTHER_RX = rx(r"notice\s+of\s+(?:an?\s+|the\s+)?(?:(?:fy\s?)?20\d\d\s+)?(?:extraordinary\s+general\s+meeting|special\s+general\s+meeting|"
                   r"general\s+meeting|scheme\s+meeting|court[\s\-]convened\s+(?:scheme\s+)?meeting|class\s+meeting|"
                   r"meeting\s+of\s+(?:shareholders|unitholders|members|security\s?holders)|egm|"
                   r"general\s+meeting\s+and\s+explanatory)")
-AGM_BODY_RX = rx(r"annual\s+general\s+meeting|annual\s+(?:(?:share|stock)holders?\W{0,2}s?\s+)?meeting|annual\s+meeting\s+of\s+(?:share|stock)?holders|annual\s+meeting\s+of\s+members")
+AGM_BODY_RX = rx(r"annual\s+general\s+meeting|annual\s+general\s+and\s+special\s+meeting|annual\s+and\s+special\s+meeting|annual\s+(?:(?:share|stock)holders?\W{0,2}s?\s+)?meeting|annual\s+meeting\s+of\s+(?:share|stock)?holders|annual\s+meeting\s+of\s+members")
 NOT_AGM_BODY_RX = rx(r"extraordinary\s+general\s+meeting|special\s+general\s+meeting|scheme\s+meeting|scheme\s+of\s+arrangement|"
                      r"court[\s\-]convened|class\s+meeting|asset\s+sale|sale\s+of\s+(?:the\s+)?(?:company'?s?\s+)?(?:assets|business)")
 CGS_TITLE_RX = rx(r"corporate\s+governance(?:\s+statement)?")
@@ -1454,7 +1467,8 @@ def dominant_style(entries):
 # NOM extraction
 # ---------------------------------------------------------------------------
 
-_LABEL_LINE_RE = rx(r"^\s*(date\s*(?:and|&)\s*time|date|time|venue|location|place|when|where|in[\s\-]person|online)\s*(?:of\s+(?:the\s+)?meeting)?\s*[:\-]?\s*(.*)$")
+# 1.2.7: \b after the label so "DATED NOVEMBER 3, 2026" (the sign-off) is not read as a Date: label; "Time and date" is a label too
+_LABEL_LINE_RE = rx(r"^\s*(date\s*(?:and|&)\s*time|time\s*(?:and|&)\s*date|date|time|venue|location|place|when|where|in[\s\-]person|online)\b\s*(?:of\s+(?:the\s+)?meeting)?\s*[:\-]?\s*(.*)$")
 
 
 def _bad_content_start(c):
@@ -1505,6 +1519,14 @@ def cover_note_dates(text):
     return out
 
 
+_SPLIT_DAY_RX = re.compile(r"\b(\d) (\d) (?=(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\b)")
+
+
+def fix_split_day(s):
+    """Kerned PDFs extract the day of month as two characters ("Wednesday, 2 1 October"): rejoin them ("21 October")."""
+    return _SPLIT_DAY_RX.sub(r"\1\2 ", s or "")
+
+
 def extract_meeting(text, exclude=None):
     """text = multi-line normalised text of first pages. Returns dict.  exclude = cover-note (lodgement) dates that are never the
     meeting date; a date on or before the latest of them is treated as a lodgement date and the search continues."""
@@ -1549,7 +1571,7 @@ def extract_meeting(text, exclude=None):
             i += 1
     chosen = None
     for label, content in segs:
-        if label in ("date", "time", "date and time", "when"):
+        if label in ("date", "time", "date and time", "time and date", "when"):
             ds = [d for d in find_dates(content)]
             if label == "date" and ds and ds[0]["date"] in exclude:
                 continue          # cover-note 'Date' line: lodgement date, not the meeting date
@@ -1559,21 +1581,33 @@ def extract_meeting(text, exclude=None):
             if label == "date" and not ds and tm:
                 res["transposed"] = True
             if ds and chosen is None:
-                chosen = ("label", ds[0], content)
+                chosen = ("label", ds[0], content, label)
             if tm and res["time"] is None:
                 res["time"] = tm
         elif label in ("venue", "location", "place", "where", "in person", "in-person") and res["venue"] is None and plausible_venue(content, True):
             res["venue"] = content[:200]
+    if chosen and chosen[3] == "date":
+        # 1.2.7: a bare "Date: 18 September 2026" is often the notice's own sign-off date. When the opening sentence ("... Meeting ... will be held
+        # at ... on Wednesday, 21 October 2026") gives a different date with a printed weekday, that sentence is the meeting date.
+        ftp = fix_split_day(flat(text))
+        for mm in re.finditer(r"(?:will\s+be\s+held|is\s+to\s+be\s+held|to\s+be\s+held)", ftp, re.I):
+            if not re.search(r"meeting|agm", ftp[max(0, mm.start() - 160):mm.start()], re.I):
+                continue
+            dsp = [d for d in find_dates(ftp[mm.start(): mm.start() + 450]) if d["date"] is not None and d["wd"]]
+            if dsp:
+                if dsp[0]["date"] != chosen[1]["date"] and dsp[0]["date"] > chosen[1]["date"]:
+                    chosen = None
+                break
     if chosen and lodged and chosen[1]["date"] is not None and chosen[1]["date"] <= lodged:
         chosen = None             # earlier than the cover-note date: a lodgement date, keep looking
         res["time"] = None
     if chosen:
-        _, d, content = chosen
+        _, d, content, _lab = chosen
         res.update(date=d["date"], date_raw=d["raw"], wd_printed=d["wd"], source="labelled DATE/TIME")
         res["date_invalid"] = d["date"] is None
     else:
         # phrase search
-        ft = flat(text)
+        ft = fix_split_day(flat(text))
         cand = None
         for m in re.finditer(r"(?:will\s+be\s+held|is\s+to\s+be\s+held|to\s+be\s+held|will\s+take\s+place|is\s+convened|hereby\s+given)", ft, re.I):
             win = ft[m.start(): m.start() + 450]
@@ -1773,7 +1807,10 @@ REM_ANY = (r"(?:(?:directors'?\s+)?remuneration(?:\s+policy)?\s+(?:committee\s+)
            r"(?:remuneration|compensation)(?:\s+(?:and|&)\s+\w+){0,2}\s+committee\s+report|"
            r"(?:people|nominations?|governance)\s+(?:and|&)\s+(?:remuneration|compensation)\s+committee\s+report|"
            r"compensation\s+discussion\s+(?:and|&)\s+analysis|(?:statement\s+of\s+)?executive\s+compensation|compensation\s+report)")
-REM_CONTENTS_RX = rx(REM_ANY)
+# 1.2.8: a contents page entry that is only "Remuneration" (Summerset: "Remuneration 110") is the remuneration report; used for contents entries only,
+# not for the heading scan, where a bare "Remuneration" line is too common to trust
+REM_CONTENTS_RX = rx(REM_ANY + r"|^\W*(?:directors'?\s+|executive\s+)?remuneration\W*$")
+CG_CONTENTS_RX = rx(SECTION_PATTERNS["corporate_governance"] + r"|^\W*governance\W*$")
 _REM_HEAD_RX = rx(r"^\W*" + REM_ANY + r"\b")
 _CG_HEAD_RX = rx(r"^\W*corporate\s+governance(?:\s+statement)?\b")
 _DIR_HEAD_RX = rx(r"^\W*directors?'?s?'?\s+report\b")
@@ -1790,6 +1827,8 @@ _HEAD_SQ = {id(_REM_HEAD_RX): ("remunerationreport", "directorsremunerationrepor
             id(_DIR_HEAD_RX): ("directorsreport", "directorreport")}
 
 
+_AGENDA_PAGE_RX = rx(r"business\s+of\s+the\s+meeting|to\s+receive\s+and\s+(?:consider|adopt|table)|ordinary\s+business|special\s+business|"
+                     r"\bitems?\s+\d|\bresolutions?\s+\d|notice\s+is\s+(?:hereby\s+)?given")
 _AR_ONLY_HEAD_RX = rx(r"^\W*(?:independent\s+auditor'?s?'?\s+report|auditor'?s?'?\s+report|notes\s+to\s+(?:the\s+)?(?:consolidated\s+)?financial\s+statements|"
                       r"(?:consolidated\s+)?statements?\s+of\s+(?:profit\s+or\s+loss|financial\s+position|comprehensive\s+income|cash\s+flows?|changes\s+in\s+equity))\b")
 
@@ -1884,6 +1923,9 @@ def _noise_entity(name):
     if not n:
         return True
     if _PROVIDER_RX.search(n):
+        return True
+    # 1.2.7: "Services Pty Ltd" is the tail of a registry name ("Computershare Investor Services Pty Ltd") cut at a line break
+    if re.fullmatch(r"\W*(?:\w+\s+)?services\W*", re.sub(r"\b(?:pty|ltd|limited|inc|corp|plc|nl)\b\.?", "", n, flags=re.I).strip(), re.I):
         return True
     if not _ENTITY_SUFFIX_RX.search(n):
         return True
@@ -1987,7 +2029,8 @@ def classify_notice(pages, ft8, V):
                 continue
             title = block
         tsq = squeeze(title)
-        agm_t = bool(NOM_AGM_RX.search(title) or "noticeofannualgeneralmeeting" in tsq or "noticeofagm" in tsq)
+        tsq = squeeze_noyear(title)
+        agm_t = bool(NOM_AGM_RX.search(title) or "noticeofannualgeneralmeeting" in tsq or "noticeofannualgeneralandspecialmeeting" in tsq or "noticeofagm" in tsq)
         other_m = _NOT_AGM_TITLE_RX.search(title)
         if agm_t and not other_m:
             return "AGM"
@@ -2014,6 +2057,9 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
     res["abn_alt_expected"] = list(abn_ctx.get("alts", []))
     res["abn_source"] = abn_ctx.get("abn_source")
     res["company_name_used"] = company_name
+    for _fn in (abn_ctx.get("former_names") or []):      # 1.2.7: accept the former name(s) of a renamed company as the same entity
+        if _fn and company_name and _fn.lower() not in company_name.lower():
+            company_name = company_name + " | " + _fn
     res["company_name_source"] = abn_ctx.get("name_source")
     V = Verdict(res)
     t0 = time.time()
@@ -2136,7 +2182,8 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
             V.w("letter labels '%s' as the issuer, not the target" % issuer_other_name)
     if code and issuer_codes and code.upper() not in issuer_codes:
         V.w("letter labels another entity as issuer (ASX code %s), not %s" % (", ".join(issuer_codes), code.upper()))
-    elif code and len(lcodes) >= 2:
+    elif code and len([c_ for c_ in lcodes if not (c_ != code.upper() and c_.startswith(code.upper()))]) >= 2:
+        # (1.2.7: a second class of the same issuer, such as NWS and NWSLV, is not another entity)
         V.s("cover letter names several listed entities: %s" % ", ".join(lcodes))
     elif (code and lcodes and code.upper() not in lcodes and H["status"] == "header_ok" and H["type"] in ("name", "name+code")
           and H["type"] == "name"):
@@ -2317,7 +2364,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
     # NOM
     nom_title_pages = []
     for i, tp in enumerate(tops):
-        if NOM_ANY_RX.search(tp) or NOM_OTHER_RX.search(tp) or "noticeofannualgeneralmeeting" in squeeze(tp) or "noticeofmeeting" in squeeze(tp):
+        if NOM_ANY_RX.search(tp) or NOM_OTHER_RX.search(tp) or "noticeofannualgeneralmeeting" in squeeze_noyear(tp) or "noticeofmeeting" in squeeze_noyear(tp):
             nom_title_pages.append(i)
     nom_title_strong = [i for i in nom_title_pages if not (i == 0 and cover_letter_p1)]
     if nom_title_strong:
@@ -2406,9 +2453,12 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
     # unless the file carries annual-report-only markers (Directors' Report heading, financial statements, auditor's report)
     if kind == "NOM":
         early = " ".join(flat(p12[i])[:700] for i in tx_idx[:2])
-        nom_early = bool(NOM_ANY_RX.search(early) or "noticeofmeeting" in squeeze(early) or re.search(r"notice\s+is\s+(?:hereby\s+)?given", early, re.I))
-        ar_only = any(head_lines_match(p12[i], _DIR_HEAD_RX, 6, _HEAD_SQ[id(_DIR_HEAD_RX)])
-                      or head_lines_match(p12[i], _AR_ONLY_HEAD_RX, 6) for i in range(len(p12)))
+        nom_early = bool(NOM_ANY_RX.search(early) or "noticeofmeeting" in squeeze_noyear(early) or re.search(r"notice\s+is\s+(?:hereby\s+)?given", early, re.I))
+        # 1.2.7: an agenda item such as "To receive and consider the Financial Report, Directors' Report and Auditor's Report" wraps
+        # onto a line that looks like a report heading ("Auditor's Report"); a page of meeting business is not an annual-report page
+        ar_only = any((head_lines_match(p12[i], _DIR_HEAD_RX, 6, _HEAD_SQ[id(_DIR_HEAD_RX)])
+                       or head_lines_match(p12[i], _AR_ONLY_HEAD_RX, 6)) and not _AGENDA_PAGE_RX.search(flat(p12[i]))
+                      for i in range(len(p12)))
         feats["nom_title_early"], feats["ar_only_markers"] = nom_early, ar_only
         if nom_early and not ar_only and scores["AR"] >= scores["NOM"]:
             scores["NOM"] = scores["AR"] + 1
@@ -2521,7 +2571,8 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
 
     # ---- period ----
     ident_flat = flat("\n".join(p12 if kind in ("AR", "REM") else p8))
-    per = find_periods(ident_flat, nom=(kind == "NOM"), max_year=year + 1)
+    # 1.2.7: a notice names forward dates ("for the year ended 30 June 2027 under the plan"); its own period cannot end after the AGM year
+    per = find_periods(ident_flat, nom=(kind == "NOM"), max_year=(year if kind == "NOM" else year + 1))
     pdate, praw, pmode = choose_period(per)
     if per["half_seen"] and g != "HALF_YEAR":
         V.warn("half-year / interim period text seen (ignored for period check)")
@@ -2620,8 +2671,29 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
                         V.s("no period-end date found; meeting year %d differs from AGM year %d" % (md.year, year))
                 elif md.year != year:
                     V.s("meeting date year %d differs from AGM year %d" % (md.year, year))
+                elif res["period_end_date"]:
+                    # 1.2.7: a non-December year end in the previous calendar year (30 Sep 2025 for a Feb 2026 meeting) is right when the meeting
+                    # follows the period end by 1 to 8 months; the period check alone cannot tell it from a stale notice
+                    try:
+                        pe = _dt.date.fromisoformat(res["period_end_date"])
+                    except ValueError:
+                        pe = None
+                    if pe and pe.year == year - 1 and pe.month != 12 and res["period_ok"] is None and 30 <= (md - pe).days <= 240:
+                        V.suspect[:] = [x for x in V.suspect if not x.startswith("period looks like prior year")]
+                        res["period_ok"] = True
+                        V.warn("period end %s is the previous calendar year; consistent with the meeting date %s" % (pe.isoformat(), md.isoformat()))
+                        res["checks_made"].append("period end (%s) against meeting date" % pe.isoformat())
             if md is None and res["period_end_date"] is None:
                 V.s("no period-end date found in first 8 pages")
+
+    # 1.2.7: a registered managed investment scheme prints an ARSN and names its Responsible Entity; such a trust normally holds no AGM
+    if kind in ("AR", "CGS"):
+        _f12 = ft12.lower()
+        res["managed_scheme"] = bool(re.search(r"responsible\s+entity", _f12)
+                                     and (re.search(r"\barsn\b", _f12) or re.search(r"registered\s+managed\s+investment\s+scheme", _f12))
+                                     # a stapled group (a company stapled to a trust) holds an AGM for its company; a trust alone does not
+                                     and not re.search(r"\bstapled\b", _f12)
+                                     and len(re.findall(r"annual\s+general\s+meeting|\bagm\b", _f12)) < 3)
 
     # ---- AR specifics ----
     if kind == "AR" or (g == "AR" and kind != "REM"):
@@ -2632,7 +2704,7 @@ def check_file(path, kind, code, year, company_name, fy_end_month, fast, pypdf, 
             e = pick_entry(ctn["entries"], REM_CONTENTS_RX, style)
             if e:
                 rem_p = res["remuneration_report_page_printed"] = e[1]
-            e = pick_entry(ctn["entries"], SECTION_RX["corporate_governance"], style)
+            e = pick_entry(ctn["entries"], CG_CONTENTS_RX, style)
             if e:
                 cg_p = res["corporate_governance_page_printed"] = e[1]
             if rem_p is None and cg_p is None and not any(en[1] is not None for en in ctn["entries"]):

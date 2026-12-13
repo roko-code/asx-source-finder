@@ -105,9 +105,10 @@ NOM_PATTERN = r'\bnotices?\b.*\b(meetings?|agms?|egms?|gms?)(?![A-Za-z])'
 # Some companies lodge the notice under a title with no "notice" in it (Auckland Airport: "2026 Annual Meeting"; the
 # notice and proxy form are attachments). These are tried only AFTER every headline that says "notice", and only if they
 # do not look like a meeting outcome, speech, webcast or presentation. The checker still has to confirm the file.
-NOM_LOOSE_PATTERN = r"\b(?:annual|general|special|extraordinary)\s+(?:general\s+)?meetings?\b|\b(?:agm|egm)s?\b"
+NOM_LOOSE_PATTERN = (r"\b(?:annual|general|special|extraordinary)\s+(?:general\s+)?meetings?\b|\b(?:agm|egm)s?\b|"
+                     r"\bproxy\s+(?:statement|circular)\b|\binformation\s+circular\b|\bdef\s?14a\b|\bschedule\s+14a\b")      # 1.2.7: News Corp / Canadian filers
 NOM_LOOSE_EXCLUDE = (r"result|outcome|poll|voting|proxies|chair|address|speech|presentation|webcast|web\s*cast|minutes|"
-                     r"transcript|script|questions|update|trading|guidance|\bcall\b|conference")
+                     r"transcript|script|questions|update|trading|guidance|\bcall\b|conference|supplement|amend|ancillary|certificat|additional\s+materials")
 
 # Case-Based AR Selection — matches the logic in src/fetch_annual_reports.py
 # Cases are tried in order; the first match wins. Each case defines:
@@ -196,6 +197,13 @@ AR_SELECTION_CASES = [
         "exclude": ["Letter"],
         "min_pages": 5,
         "min_size_bytes": 1_000_000,
+    },
+    {
+        "name": "year_ended_results",     # 1.2.7: "Financial Results for the Year Ended 31 December 2025" (Summerset): a long full-year package, last resort
+        "pattern": r"Financial Results\s+for\s+the\s+(?:Full\s+)?Year\s+Ended",
+        "exclude": ["Letter"],
+        "min_pages": 60,
+        "min_size_bytes": 5_000_000,
     },
     {
         "name": "financial_results_full_year",
@@ -393,13 +401,23 @@ def verify_pdf(pdf_bytes: bytes, min_pages: int = 10, min_size_bytes: int = 1_00
 # ---------------------------------------------------------------------------
 # Case-Based Report Matching Logic
 # ---------------------------------------------------------------------------
+# 1.2.7: "Appendix 4E and 2025 Annual Report, 15cps 2H25 Dividend" (RPL) is an annual report: "2H25" there names the dividend, not a half-year report
+_DIV_TAIL_RE = re.compile(r"\b(?:[12]H|H[12])(?:FY)?\s?\d{2,4}\s+(?:final\s+|interim\s+|special\s+)?(?:dividend|distribution)s?\b", re.IGNORECASE)
+_AR_WORDS_RE = re.compile(r"annual\s+report|financial\s+report", re.IGNORECASE)
+_AR_DIV_OK_RE = re.compile(r"appendix\s+4e|\b(?:fy\s?)?\d{2,4}\s+annual\s+report|annual\s+report\s+(?:fy\s?)?\d{2,4}|\bfy\s?\d{2,4}\b", re.IGNORECASE)
+
+
 def select_report_case(headline: str) -> dict | None:
     """Match a headline against AR selection cases. Returns the matched case dict or None."""
     headline_lower = headline.lower()
-    if INTERIM_RE.search(headline):
+    scan = _DIV_TAIL_RE.sub("", headline) if _AR_WORDS_RE.search(headline) else headline
+    if INTERIM_RE.search(scan):
         return None
     for case in AR_SELECTION_CASES:
-        if any(ex.lower() in headline_lower for ex in case["exclude"]):
+        excl = case["exclude"]
+        if case["name"] in ("annual_report", "financial_report") and _AR_DIV_OK_RE.search(headline):
+            excl = [ex for ex in excl if ex != "Dividend"]       # "Appendix 4E and 2025 Annual Report, 15cps Final Dividend" is still the annual report
+        if any(ex.lower() in headline_lower for ex in excl):
             continue
         if re.search(case["pattern"], headline, re.IGNORECASE):
             return case
@@ -421,6 +439,10 @@ def is_rem_report(headline: str) -> bool:
     if re.search(r"ancillary|certificat|interim|half[\s-]*year|quarter|presentation|webcast", headline, re.I):
         return False   # e.g. "2026 Management Information Circular - Ancillary Documents" (5 pages of forms)
     return select_report_case(headline) is None and not re.search(NOM_PATTERN, headline, re.IGNORECASE)
+
+
+# 1.2.7: headlines that appear only when a company is admitted to the ASX Official List
+ADMISSION_RE = re.compile(r"Admission\s+and\s+Quotation|Admission\s+to\s+(?:the\s+)?Official\s+List|Appendix\s+1[ABC]\b|Information\s+Form\s+and\s+Checklist|Pre-Quotation\s+Disclosure", re.I)
 
 
 def is_cgs_report(headline: str) -> bool:
@@ -452,7 +474,7 @@ def extract_report_year(headline: str, pub_year: int) -> int:
 # Every other case (Appendix 4E, full year results, FY results ...) is a FALLBACK document: it is saved as
 # <CODE>_<year>_AR_<case>.pdf so it cannot be mistaken for an annual report, and is flagged in the log
 # and in download_summary_*.csv. Rename it yourself if you decide it is acceptable.
-PRIMARY_AR_CASES = {"annual_report", "financial_report", "integrated_report"}
+PRIMARY_AR_CASES = {"annual_report", "financial_report", "integrated_report", "year_ended_results"}   # 1.2.7: Summerset lodges its annual report as "Financial Results for the Year Ended ..." (confirmed by Robert)
 
 _MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
 _HELD_RE = re.compile(
@@ -515,7 +537,7 @@ except Exception as _e:            # the checker is optional: the finder still d
     CS_ERROR = str(_e)
 
 APP_NAME = "ASX Source Finder"
-APP_VERSION = "1.2.6 (12 Dec 2026)"
+APP_VERSION = "1.2.9 (13 Dec 2026)"
 RANK = {None: 0, "confirmed": 0, "suspect": 1, "wrong": 2}
 
 
@@ -617,7 +639,13 @@ class SourceFinder:
     def _ann(self, code, year):
         k = (code, year)
         if k not in self._ann_cache:
-            self._ann_cache[k] = self.client.search_announcements(code, year)
+            anns = list(self.client.search_announcements(code, year))
+            # 1.2.7: a company that changed its ASX code (Magellan MFG -> Barrenjoey BJY) lodged earlier documents under the old code;
+            # the registry column former_codes lists them and their announcements are added to the new code's list
+            for fc in [x.strip().upper() for x in re.split(r"[;,\s]+", (registry_row(code).get("former_codes") or "")) if x.strip()]:
+                if fc != code.upper():
+                    anns += self.client.search_announcements(fc, year)
+            self._ann_cache[k] = anns
         return self._ann_cache[k]
 
     @staticmethod
@@ -659,7 +687,7 @@ class SourceFinder:
             return {}
         keys = ["entity_found", "entity_match_type", "abn_match", "abn_expected", "period_end_found", "period_end_date", "period_ok",
                 "doctype_guess", "contents_page_pdf", "remuneration_report_page_printed",
-                "corporate_governance_page_printed", "cg_statement_separate", "page_offset_pdf_minus_printed",
+                "corporate_governance_page_printed", "cg_statement_separate", "managed_scheme", "page_offset_pdf_minus_printed",
                 "cover_letter_attachments", "cover_letter_detected", "combined_cgs_4g", "meeting_date",
                 "meeting_weekday_printed", "meeting_time", "meeting_venue", "meeting_type", "other_entities",
                 "encrypted", "remuneration_report_pdf_page_found", "remuneration_report_located_by",
@@ -963,6 +991,48 @@ class SourceFinder:
         old["info"] = list(old.get("info") or []) + [f"look-back to {y - 1}: {len(cands)} candidate(s) tried; none had a period end 1 to 11 months before the meeting"]
         rep["docs"].insert(min(idx, len(rep["docs"])), old)
 
+    def _cgs_lookback(self, rep, ctx, code, y):
+        """1.2.7. When the annual report was found by the look-back (a September year end: lodged in y-1 for a meeting in y), the governance
+        statement is lodged with it in y-1 as well (ALL: "Appendix 4G and 2025 Corporate Governance Statement", December 2025, AGM February 2026).
+        Only the one cycle's statement can be in the y-1 list for such a company, so the best governance-statement headline there is tried."""
+        ar = next((d for d in rep["docs"] if d["kind"] == "AR" and d["year"] == y and d["status"] in ("saved", "existing")), None)
+        if ar is None or "found by look-back" not in (ar.get("note") or ""):
+            return
+        old = next((d for d in rep["docs"] if d["kind"] == "CGS" and d["year"] == y), None)
+        if old is None or old["status"] not in ("missing",):
+            return
+        cg = [self._cand(a, y) for a in self._ann(code, y - 1) if is_cgs_report(a.get("headline", ""))]
+        if not cg:
+            old["info"] = list(old.get("info") or []) + [f"look-back to {y - 1}: no governance-statement headline"]
+            return
+        cg.sort(key=lambda c: (0 if re.search(r"corporate governance statement", c["headline"], re.I) else 1, -c["size"]))
+        spec = self._spec_cgs(code, y)
+        name = spec["name_fn"](y, None)
+        idx = rep["docs"].index(old)
+        rep["docs"].remove(old)
+        rep["_names"].discard(name)
+        before = len(rep["docs"])
+        keep_flag, self.opts.skip_existing = self.opts.skip_existing, False
+        try:
+            new = self._acquire(rep, ctx, spec, cg)
+        finally:
+            self.opts.skip_existing = keep_flag
+        if new["status"] in ("saved", "existing") and new.get("verdict") in (None, "confirmed", "suspect"):
+            new["note"] = f"found by look-back: lodged in {y - 1} with the annual report for the {y} meeting. Labelled by the meeting year ({y})."
+            self._log(f"{code} CGS {y}: found by look-back in {y - 1} announcements ({new['file']})", "info")
+            return
+        for d in list(rep["docs"][before:]):
+            if d is new or d["kind"] == "CGS":
+                rep["docs"].remove(d)
+        for pth in (self.download_dir / name, self.download_dir / REVIEW_DIR / name):
+            try:
+                if pth.exists() and new["status"] in ("saved", "review"):
+                    pth.unlink()
+            except OSError:
+                pass
+        old["info"] = list(old.get("info") or []) + [f"look-back to {y - 1}: {len(cg)} governance-statement candidate(s) tried; none usable"]
+        rep["docs"].insert(min(idx, len(rep["docs"])), old)
+
     def _spec_nom(self, code, y):
         def label(c, data):
             ly, basis = label_nom_year(c["headline"], c["search_year"], data)
@@ -1080,11 +1150,19 @@ class SourceFinder:
                 doc = self._acquire(rep, ctx, self._spec_nom(code, end_y), nom)
                 if doc["status"] == "missing":
                     self._log(f"{code} NOM {end_y}: no notice of meeting found", "warning")
+                    # 1.2.7: a company admitted to ASX in this year (GLC, EF2, FDC in 2026) has admission documents in its list and no earlier meeting on ASX
+                    for sy in (end_y,):
+                        adm = next((a_.get("headline", "") for a_ in self._ann(code, sy) if ADMISSION_RE.search(a_.get("headline", ""))), None)
+                        if adm:
+                            rep["newly_admitted"] = f"{adm} ({sy})"
+                            break
                 tick()
 
             if self.opts.ar and self.opts.lookback and not self.should_stop():
                 try:
                     self._ar_lookback(rep, ctx, code, end_y)
+                    if self.opts.cgs:
+                        self._cgs_lookback(rep, ctx, code, end_y)
                 except Exception as e:      # never let the look-back stop the run
                     self._log(f"{code} AR {end_y}: look-back failed: {e}", "warning")
 
@@ -1242,11 +1320,13 @@ def build_json(rep, eng) -> dict:
             "verdict": d.get("verdict"), "fallback": bool(d.get("fallback")), "headline": d.get("headline") or "",
             "url": d.get("url") or "", "pages": d.get("pages"), "size_bytes": d.get("size"),
             "reasons": d.get("reasons") or [], "warnings": d.get("warnings") or [], "note": d.get("note") or "",
-            "for_annual_report": d.get("for_ar") or "", "extras": d.get("extras") or {},
+            "for_annual_report": d.get("for_ar") or "", "extras": d.get("extras") or {}, "not_applicable": d.get("na") or "",
             "candidates_tried": [{k: t.get(k) for k in ("headline", "url", "size", "case", "outcome", "verdict", "year", "pages")} for t in tr],
         })
         issue = None
-        if d["status"] in ("missing", "failed", "review"):
+        if d.get("na"):
+            pass
+        elif d["status"] in ("missing", "failed", "review"):
             issue = "remuneration_report_missing" if d["kind"] == "REM" else "missing"
         elif d.get("verdict") == "wrong":
             issue = "wrong"
@@ -1276,7 +1356,7 @@ def build_json(rep, eng) -> dict:
                     "doc_profile": (row or {}).get("doc_profile_suggested") or ""},
         "run": {"first_year": rep["start"], "meeting_year": rep["end"], "types": rep["types"], "folder": str(eng.download_dir),
                 "check_only": bool(rep.get("offline")), "checking": bool(eng.opts.check and CS), "valid_code": rep["valid_code"]},
-        "summary": {"found": len(found), "missing": sum(1 for d in rep["docs"] if d["status"] in ("missing", "failed", "review")),
+        "summary": {"found": len(found), "missing": sum(1 for d in rep["docs"] if d["status"] in ("missing", "failed", "review") and not d.get("na")),
                     **cnt, "concerns": {k.lower(): v for k, v in sev.items()}},
         "documents": docs,
         "needs_follow_up": follow,
@@ -1324,6 +1404,25 @@ def assess(rep):
     for d in rep["docs"]:
         k, y = d["kind"], d["year"]
         label = f"{k} {y}"
+        if d["status"] == "missing" and k in ("NOM", "REM"):
+            # 1.2.7: a registered managed investment scheme (ARSN, Responsible Entity) normally holds no AGM; its unitholders meet only when requested or required
+            if k == "NOM" and rep.get("newly_admitted"):
+                d["na"] = (f"newly admitted to ASX in {y} (announcement: {rep['newly_admitted']}); no notice of meeting has been lodged on ASX "
+                           "(any earlier meeting was held before admission, or the first one has not been called)")
+                C.append(("LOW", f"No notice of meeting for {code}: the company was admitted to ASX in {y} ({rep['newly_admitted']}). "
+                                 "A meeting held before admission is not on ASX, and a first meeting after admission may not have been called yet; run again once a notice is lodged."))
+                continue
+            _arx = next((x for x in rep["docs"] if x["kind"] == "AR" and x["status"] in ("saved", "existing")
+                         and (x.get("extras") or {}).get("managed_scheme")), None)
+            if _arx is not None:
+                what = "notice of meeting" if k == "NOM" else "remuneration report"
+                d["na"] = ("registered managed investment scheme (ARSN and Responsible Entity printed in " + (_arx.get("file") or "the annual report")
+                           + ("): no AGM is held, so there is no notice of meeting" if k == "NOM"
+                              else "): a trust has no remuneration report of its own (the Corporations Act requires one of a company)"))
+                C.append(("LOW", f"No {what} for {code}: this looks like a registered managed investment scheme (a trust). "
+                                 + ("It normally holds no AGM, so no ASA voting-intentions pack applies unless the trust has called a unitholder meeting."
+                                    if k == "NOM" else "A trust is not required to publish one.")))
+                continue
         if d["status"] == "missing":
             _ar = next((x for x in rep["docs"] if x["kind"] == "AR" and x["year"] == y), None) or {}
             _ev = (_ar.get("extras") or {}).get("rem_separate_evidence")
@@ -1393,7 +1492,7 @@ def assess(rep):
                         C.append(("LOW", f"{who}: no remuneration report inside this annual report{part}; a separate remuneration report was found: {rd['file']} ({(rd.get('verdict') or 'not checked').upper()})."))
                     # a missing separate report is reported as MISSING REM below
                 else:
-                    C.append(("HIGH" if y == end else "MED", f"{who}: the remuneration report was not found in this annual report (not on the contents page, and no matching heading by scan{part}). "
+                    C.append(("LOW" if ex.get("managed_scheme") else ("HIGH" if y == end else "MED"), f"{who}: the remuneration report was not found in this annual report (not on the contents page, and no matching heading by scan{part}). "
                                                               "The search for a separate remuneration report was not run (that document type is switched off, or checking is off)."))
             if ex.get("cg_statement_separate") is True:
                 C.append(("LOW", f"{who}: the governance statement is a separate document from the annual report."))
